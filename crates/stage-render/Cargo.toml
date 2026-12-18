@@ -1,0 +1,13 @@
+[package]
+name = "stage-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+stage-core = { path = "../stage-core" }
+wgpu.workspace = true
+glam.workspace = true
+image.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+anyhow.workspace = true

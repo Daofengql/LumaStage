@@ -1,0 +1,33 @@
+# Local builds, tests and dependencies
+/target/
+/release/
+/preview/
+/verify/
+/output/
+/ui/node_modules/
+__pycache__/
+*.pyc
+.venv/
+*.log
+
+# Keep only engine icons in the public asset tree.
+/assets/*
+!/assets/icon/
+/assets/icon/*
+!/assets/icon/app_icon.ico
+!/assets/icon/app_icon.png
+/models/
+*.avatar
+*.glb
+*.blend
+*.blend1
+/scripts/export_assets.py
+
+# Local settings and editor files
+.env
+.env.*
+*.local
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp

@@ -1,0 +1,189 @@
+use glam::{Mat4, Vec3};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgMode {
+    Transparent = 0,
+    GreenScreen = 1,
+    BlueScreen = 2,
+    StudioDark = 3,
+}
+
+impl BgMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Transparent => "transparent",
+            Self::GreenScreen => "green",
+            Self::BlueScreen => "blue",
+            Self::StudioDark => "studio",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "green" => Self::GreenScreen,
+            "blue" => Self::BlueScreen,
+            "studio" => Self::StudioDark,
+            _ => Self::Transparent,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LightSettings {
+    pub key_intensity: f32,
+    pub fill_intensity: f32,
+    pub rim_intensity: f32,
+    pub ibl_intensity: f32,
+    pub emission_mult: f32,
+    pub exposure: f32,
+    pub bloom_strength: f32,
+    pub bloom_threshold: f32,
+    pub bg_mode: BgMode,
+    /// Mesh names hidden by avatar manifest toggles.
+    pub hidden_meshes: std::collections::HashSet<String>,
+}
+
+impl Default for LightSettings {
+    fn default() -> Self {
+        Self {
+            key_intensity: 1.65,
+            fill_intensity: 0.34,
+            rim_intensity: 0.48,
+            ibl_intensity: 0.46,
+            emission_mult: 1.00,
+            exposure: 0.90,
+            bloom_strength: 0.26,
+            bloom_threshold: 1.75,
+            bg_mode: BgMode::Transparent,
+            hidden_meshes: std::collections::HashSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CameraState {
+    pub target: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub fov_y_deg: f32,
+    pub orthographic: bool,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            target: Vec3::new(0.0, 1.24, 0.0),
+            yaw: 0.0,
+            pitch: 0.05,
+            distance: 4.15,
+            fov_y_deg: 36.0,
+            orthographic: false,
+        }
+    }
+}
+
+impl CameraState {
+    pub fn preset(c: &stage_core::CameraPresetDef) -> Self {
+        Self {
+            target: c.target.into(),
+            distance: c.distance,
+            yaw: c.yaw,
+            pitch: c.pitch,
+            fov_y_deg: c.fov_y_deg,
+            orthographic: false,
+        }
+    }
+    pub fn fit(model: &stage_core::LoadedModel, aspect: f32) -> Self {
+        let extent = (model.bounds_max - model.bounds_min) * 0.5;
+        let target = (model.bounds_max + model.bounds_min) * 0.5;
+        let distance = (extent.y.max(extent.x / aspect.max(0.1)) * 1.10
+            / (18f32.to_radians().tan())
+            + extent.z)
+            .max(0.1);
+        Self {
+            target,
+            distance,
+            yaw: 0.,
+            pitch: 0.,
+            fov_y_deg: 36.,
+            orthographic: false,
+        }
+    }
+
+    // Keep the height at the target plane identical when switching projections.
+    pub fn view_height(&self) -> f32 {
+        2. * self.distance * (self.fov_y_deg.to_radians() * 0.5).tan()
+    }
+    pub fn set_height(&mut self, height: f32) {
+        self.distance =
+            (height / (2. * (self.fov_y_deg.to_radians() * 0.5).tan())).clamp(0.001, 10000.);
+    }
+    pub fn pos(&self) -> Vec3 {
+        let cp = self.pitch.cos();
+        let offset =
+            Vec3::new(self.yaw.sin() * cp, self.pitch.sin(), self.yaw.cos() * cp) * self.distance;
+        self.target + offset
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> (Mat4, Mat4, Vec3) {
+        let eye = self.pos();
+        let view = Mat4::look_at_rh(eye, self.target, Vec3::Y);
+        let far = (self.distance * 10.).max(40.);
+        let proj = if self.orthographic {
+            let y = self.view_height() * 0.5;
+            let x = y * aspect.max(0.1);
+            Mat4::orthographic_rh(-x, x, -y, y, -far, far)
+        } else {
+            Mat4::perspective_rh(
+                self.fov_y_deg.to_radians(),
+                aspect.max(0.1),
+                (self.distance * 0.01).min(0.05),
+                far,
+            )
+        };
+        (view, proj * view, eye)
+    }
+
+    /// 2D screen-plane camera pan scaled by orbit distance.
+    pub fn pan(&mut self, dx_px: f32, dy_px: f32, height: u32) {
+        let forward = (self.target - self.pos()).normalize_or_zero();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        let scale = self.view_height() / height.max(1) as f32;
+        self.target -= right * (dx_px * scale);
+        self.target += up * (dy_px * scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pan_tracks_pointer_in_screen_space() {
+        let mut cam = CameraState::default();
+        let origin = cam.target;
+        cam.pan(72., 96., 960);
+        let clip = cam.view_proj(0.75).1 * origin.extend(1.);
+        assert!((clip.x / clip.w - 0.2).abs() < 1e-4);
+        assert!((clip.y / clip.w + 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn orthographic_keeps_target_scale_and_has_parallel_rays() {
+        let mut c = CameraState::default();
+        let point = c.target + Vec3::X * 0.3;
+        let along = (c.pos() - c.target).normalize();
+        let project = |cam: &CameraState, pos: Vec3| cam.view_proj(1.).1.project_point3(pos).x;
+        let original = project(&c, point);
+        assert!(project(&c, point + along) > original);
+        c.orthographic = true;
+        assert!((project(&c, point) - original).abs() < 1e-5);
+        assert!((project(&c, point + along) - original).abs() < 1e-5);
+        c.set_height(2.);
+        assert!((c.view_height() - 2.).abs() < 1e-5);
+        assert!((project(&c, point) - 0.3).abs() < 1e-5);
+        c.pan(50., 0., 500);
+        assert!((project(&c, point) - 0.5).abs() < 1e-5);
+    }
+}

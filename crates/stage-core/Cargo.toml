@@ -1,0 +1,14 @@
+[package]
+name = "stage-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+gltf.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+image.workspace = true

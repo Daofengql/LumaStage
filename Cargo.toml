@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/stage-core",
+    "crates/stage-render",
+    "crates/stage-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+glam = { version = "0.29", features = ["bytemuck"] }
+gltf = { version = "1.4", features = ["extras"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+wgpu = "24.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+winit = "0.30"
+pollster = "0.4"
+wry = "0.50"
+tray-icon = "0.20"
+winres = "0.1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls", "Win32_UI_Controls_Dialogs",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
