@@ -1,5 +1,11 @@
+pub mod actions;
 pub mod avatar_manifest;
+pub mod body;
+pub mod first_person;
+pub mod fitting;
 pub mod gltf_loader;
+pub mod tracking_view;
+pub use tracking_view::TrackingView;
 pub mod materials;
 pub mod mesh;
 pub mod physics_config;
@@ -9,7 +15,7 @@ pub mod skeleton;
 pub mod tracking_types;
 
 pub use avatar_manifest::{
-    AvatarExpressionDef, AvatarManifest, AvatarToggleDef, CameraPresetDef, RigMapping,
+    AvatarExpressionDef, AvatarManifest, AvatarToggleDef, CameraPresetDef, ModelKind, RigMapping,
 };
 pub mod package;
 pub use materials::MatSpec;
@@ -21,4 +27,7 @@ pub use physics_config::{
 pub use physics_solver::{ColliderShape, PhysCollider, PhysicsSystem};
 pub use rig_anim::RigAnimState;
 pub use skeleton::{Bone, Skeleton};
-pub use tracking_types::{parse_osc_packet, FaceFrame, OneEuro};
+pub use tracking_types::{parse_osc_packet, FaceFrame, FaceSignals, OneEuro};
+
+pub mod strict_json;
+mod validation;

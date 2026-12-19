@@ -99,7 +99,7 @@ impl PhysicsSystem {
                     bone_idx: None,
                     shape: ColliderShape::Plane,
                     axis_local: Vec3::Y,
-                    offset_local: Vec3::ZERO,
+                    offset_local: Vec3::from_array(cc.offset),
                 }),
                 ColliderKind::Sphere => cc.bone.as_deref().and_then(|bn| skel.find(bn)).map(|bi| {
                     let wrot_inv = skel.world_rot(bi).inverse();
@@ -131,7 +131,7 @@ impl PhysicsSystem {
                                 half_height: half_h,
                             },
                             axis_local: (wrot_inv * dir_w).normalize_or_zero(),
-                            offset_local: wrot_inv * (dir_w * half_h),
+                            offset_local: wrot_inv * (Vec3::from_array(cc.offset) + dir_w * half_h),
                         }
                     })
                 }
@@ -197,7 +197,7 @@ impl PhysicsSystem {
                     .map(|i| {
                         let (bi, ci) = (order[i], order[i + 1]);
                         let seg = skel.world_pos(ci) - skel.world_pos(bi);
-                        let len = seg.length().max(0.02);
+                        let len = seg.length().max(1e-6);
                         let dir_w = seg / len;
                         let parent_bi = skel.bones[bi].parent;
                         let parent_inv = parent_bi
@@ -337,7 +337,7 @@ impl PhysicsSystem {
             .colliders
             .iter()
             .map(|c| match (c.bone_idx, c.shape) {
-                (None, ColliderShape::Plane) => WorldCol::PlaneY(0.0),
+                (None, ColliderShape::Plane) => WorldCol::PlaneY(c.offset_local.y),
                 (Some(bi), ColliderShape::Sphere { radius }) => WorldCol::Sphere(
                     skel.world_pos(bi) + skel.world_rot(bi) * c.offset_local,
                     radius,
@@ -421,6 +421,53 @@ impl PhysicsSystem {
                     (swing * parent_rot * nd.rest_local_rot).normalize(),
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antenna_preserves_length_limits_and_fixed_time_step() {
+        let config = serde_json::from_str::<PhysicsConfig>(include_str!(
+            "../../../examples/avatars/nova-motion/physics.json"
+        ))
+        .unwrap();
+        let mut sk = crate::gltf_loader::load_glb_model(include_bytes!(
+            "../../../examples/avatars/nova-motion/model.glb"
+        ))
+        .unwrap()
+        .skeleton;
+        let chain = &config.phys_bones[0];
+        let root = sk.find(&chain.root_bone).unwrap();
+        let tip = sk.bones[root].children[0];
+        let neutral = sk.world_pos(tip) - sk.world_pos(root);
+        let mut reference = None;
+        for fps in [30, 60, 120, 240] {
+            sk.reset_to_rest();
+            sk.update_world_matrices();
+            let mut solver = PhysicsSystem::from_config(&sk, &config);
+            assert_eq!(solver.stats(), (1, 1, 0));
+            for _ in 0..fps {
+                sk.reset_to_rest();
+                sk.update_world_matrices();
+                solver.step(&mut sk, 1. / fps as f32, Vec3::X * 0.12, true);
+                let v = sk.world_pos(tip) - sk.world_pos(root);
+                assert!((v.length() - neutral.length()).abs() < 1e-5);
+                assert!(v.angle_between(neutral) < chain.max_angle_deg.to_radians() + 1e-4);
+            }
+            let final_point = sk.world_pos(tip);
+            assert!(final_point.x > 0.002);
+            assert!(
+                final_point.abs_diff_eq(*reference.get_or_insert(final_point), 1e-5),
+                "{fps}"
+            );
+            sk.reset_to_rest();
+            sk.update_world_matrices();
+            solver.step(&mut sk, 0.016, Vec3::X, false);
+            assert!((sk.world_pos(tip) - sk.world_pos(root)).abs_diff_eq(neutral, 1e-6));
         }
     }
 }

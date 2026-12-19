@@ -61,8 +61,12 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
     let bin = blob.ok_or_else(|| anyhow::anyhow!("需要内嵌二进制的 GLB"))?;
     ensure!(doc.buffers().len()==1 && doc.buffers().all(|b| matches!(b.source(),gltf::buffer::Source::Bin) && b.length()<=bin.len()),"GLB 不允许引用外部文件");
     ensure!(
-        doc.nodes().len() <= 8192 && doc.skins().len() <= 1,
-        "v1 支持单蒙皮，最多 8192 节点"
+        doc.nodes().len() <= 8192 && doc.skins().len() <= 256,
+        "最多支持 256 组蒙皮、8192 个节点"
+    );
+    ensure!(
+        doc.extensions_required().next().is_none(),
+        "GLB 不支持必需扩展，请导出基础 glTF 2.0"
     );
     for a in doc.accessors() {
         ensure!(a.count() <= 4_000_000, "GLB accessor 超出限制");
@@ -95,6 +99,10 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
         let lp = Vec3::from_array(t);
         let lr = Quat::from_array(r).normalize();
         let ls = Vec3::from_array(s);
+        ensure!(
+            lp.is_finite() && lr.is_finite() && ls.is_finite() && ls.abs().min_element() > 1e-8,
+            "节点变换无效 {name}"
+        );
         bones.push(Bone {
             name,
             parent: None,
@@ -137,19 +145,45 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
 
     ensure!(eval_order.len() == bones.len(), "骨骼循环引用");
     let mut joint_bones = Vec::new();
-    if let Some(skin) = doc.skins().next() {
-        ensure!(skin.joints().len() <= 256, "最多支持 256 个关节");
+    // Reuse a palette entry only if the joint also has the same inverse bind.
+    // This is the common glTF layout when several meshes share an armature.
+    let mut joint_index = HashMap::new();
+    for skin in doc.skins() {
+        ensure!(
+            (1..=256).contains(&skin.joints().len()),
+            "蒙皮关节数应在 1–256 之间"
+        );
         let reader = skin.reader(|b| Some(&buffers[b.index()]));
         let ibms: Vec<Mat4> = reader
             .read_inverse_bind_matrices()
             .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
             .unwrap_or_default();
+        ensure!(
+            ibms.is_empty() || ibms.len() == skin.joints().len(),
+            "逆绑定矩阵数量不匹配"
+        );
+        let mut seen = std::collections::HashSet::new();
         for (ji, jnode) in skin.joints().enumerate() {
             let bi = node_to_bone[&jnode.index()];
-            bones[bi].is_joint = true;
-            if ji < ibms.len() {
-                bones[bi].inv_bind = ibms[ji];
+            ensure!(seen.insert(bi), "单组蒙皮中的关节重复 {}", bones[bi].name);
+            let inv = ibms.get(ji).copied().unwrap_or(Mat4::IDENTITY);
+            ensure!(
+                inv.is_finite() && inv.inverse().is_finite(),
+                "逆绑定矩阵无效 {}",
+                bones[bi].name
+            );
+            if bones[bi].is_joint {
+                ensure!(
+                    bones[bi].inv_bind.abs_diff_eq(inv, 1e-5),
+                    "跨蒙皮关节 {} 的逆绑定矩阵冲突，请统一绑定空间",
+                    bones[bi].name
+                );
+                continue;
             }
+            ensure!(joint_bones.len() < 256, "所有蒙皮合计最多 256 个关节");
+            bones[bi].is_joint = true;
+            bones[bi].inv_bind = inv;
+            joint_index.insert(bi, joint_bones.len() as u32);
             joint_bones.push(bi);
         }
     }
@@ -163,6 +197,11 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
     };
     skeleton.update_world_matrices();
     for b in &mut skeleton.bones {
+        ensure!(
+            b.world_mat.is_finite() && b.world_mat.inverse().is_finite(),
+            "节点世界矩阵无效 {}",
+            b.name
+        );
         b.rest_world_mat = b.world_mat;
     }
 
@@ -194,22 +233,26 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
             .unwrap_or_default();
 
         let local_to_global_joint: Option<Vec<u32>> = node.skin().map(|skin| {
-            let mut global_map = HashMap::new();
-            for (gi, &bi) in skeleton.joint_bones.iter().enumerate() {
-                global_map.insert(bi, gi as u32);
-            }
             skin.joints()
-                .map(|jn| {
-                    *global_map
-                        .get(&skeleton.node_to_bone[&jn.index()])
-                        .unwrap_or(&0)
-                })
+                .map(|jn| joint_index[&skeleton.node_to_bone[&jn.index()]])
                 .collect()
         });
         let has_skin = local_to_global_joint.is_some();
 
         for prim in mesh.primitives() {
             ensure!(prim.mode() == gltf::mesh::Mode::Triangles, "仅支持三角网格");
+            if has_skin {
+                use gltf::Semantic;
+                ensure!(
+                    prim.get(&Semantic::Joints(0)).is_some()
+                        && prim.get(&Semantic::Weights(0)).is_some()
+                        && !prim.attributes().any(|(k, _)| matches!(
+                            k,
+                            Semantic::Joints(1..) | Semantic::Weights(1..)
+                        )),
+                    "网格 {mesh_name} 需要 JOINTS_0/WEIGHTS_0，每顶点最多四个权重"
+                );
+            }
             let reader = prim.reader(|b| Some(&buffers[b.index()]));
             let Some(pos_it) = reader.read_positions() else {
                 continue;
@@ -258,6 +301,9 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
                 normals.len() == vcount
                     && uvs.len() == vcount
                     && !indices.is_empty()
+                    && indices.len().is_multiple_of(3)
+                    && uvs.iter().all(|v| v.is_finite())
+                    && normals.iter().all(|v| v.is_finite())
                     && indices.iter().all(|i| (*i as usize) < vcount),
                 "无效索引或顶点属性"
             );
@@ -278,6 +324,7 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
 
             ensure!(
                 tangents.len() == vcount
+                    && tangents.iter().flatten().all(|v| v.is_finite())
                     && joints_raw.len() == vcount
                     && weights_raw.len() == vcount,
                 "顶点数据不匹配"
@@ -292,20 +339,18 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
             for i in 0..vcount {
                 let (j, w) = if let Some(ref map) = local_to_global_joint {
                     let jr = joints_raw[i];
-                    let jg = [
-                        map.get(jr[0] as usize).copied().unwrap_or(0),
-                        map.get(jr[1] as usize).copied().unwrap_or(0),
-                        map.get(jr[2] as usize).copied().unwrap_or(0),
-                        map.get(jr[3] as usize).copied().unwrap_or(0),
-                    ];
+                    ensure!(
+                        jr.iter().all(|&j| (j as usize) < map.len()),
+                        "网格 {mesh_name} 顶点 {i} 关节索引越界"
+                    );
+                    let jg = jr.map(|index| map[index as usize]);
                     let wr = weights_raw[i];
-                    let sum = wr[0] + wr[1] + wr[2] + wr[3];
-                    let wn = if sum > 1e-6 {
-                        [wr[0] / sum, wr[1] / sum, wr[2] / sum, wr[3] / sum]
-                    } else {
-                        [1.0, 0.0, 0.0, 0.0]
-                    };
-                    (jg, wn)
+                    let sum: f32 = wr.iter().sum();
+                    ensure!(
+                        wr.iter().all(|v| (0.0..=1.).contains(v)) && sum > 1e-6,
+                        "网格 {mesh_name} 顶点 {i} 权重无效"
+                    );
+                    (jg, wr.map(|w| w / sum))
                 } else {
                     ([0, 0, 0, 0], [0.0, 0.0, 0.0, 0.0])
                 };
@@ -320,19 +365,36 @@ pub fn load_glb_model(bytes: &[u8]) -> anyhow::Result<LoadedModel> {
             }
 
             let mut morph_targets = Vec::new();
+            let mut morph_names = std::collections::HashSet::new();
             for (ti, (pos_d, norm_d, _tan_d)) in reader.read_morph_targets().enumerate() {
                 let tname = target_names
                     .get(ti)
                     .cloned()
                     .unwrap_or_else(|| format!("Target_{ti}"));
-                let p_deltas = pos_d
-                    .map(|it| it.map(Vec3::from_array).collect())
+                ensure!(
+                    !tname.trim().is_empty()
+                        && tname.len() <= 160
+                        && morph_names.insert(tname.clone()),
+                    "网格 {mesh_name} 的形变名称为空、重复或过长 {tname}"
+                );
+                let transform = |v| {
+                    if has_skin {
+                        Vec3::from_array(v)
+                    } else {
+                        node_wm.transform_vector3(Vec3::from_array(v))
+                    }
+                };
+                let p_deltas: Vec<Vec3> = pos_d
+                    .map(|it| it.map(transform).collect())
                     .unwrap_or_else(|| vec![Vec3::ZERO; vcount]);
-                let n_deltas = norm_d
-                    .map(|it| it.map(Vec3::from_array).collect())
+                let n_deltas: Vec<Vec3> = norm_d
+                    .map(|it| it.map(transform).collect())
                     .unwrap_or_else(|| vec![Vec3::ZERO; vcount]);
                 ensure!(
-                    vcount <= morph_budget && p_deltas.len() == vcount && n_deltas.len() == vcount,
+                    vcount <= morph_budget
+                        && p_deltas.len() == vcount
+                        && n_deltas.len() == vcount
+                        && p_deltas.iter().chain(&n_deltas).all(|v| v.is_finite()),
                     "形变数据异常"
                 );
                 morph_budget -= vcount;

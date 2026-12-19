@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MatSpec {
     pub name: String,
     pub prefix: String,
@@ -39,5 +39,14 @@ impl Default for MatSpec {
             is_palette: false,
             direct_roughness: None,
         }
+    }
+}
+
+impl MatSpec {
+    pub fn has_emission(&self, model: &crate::LoadedModel) -> bool {
+        self.em_strength > 0.001
+            && model
+                .textures
+                .contains_key(&format!("{}_em.png", self.prefix))
     }
 }

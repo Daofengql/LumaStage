@@ -1,0 +1,188 @@
+{
+  "schema_version": 2,
+  "id": "nova-motion",
+  "name": "星芽 · 动捕",
+  "version": "1.0.0",
+  "author": "LumaStage",
+  "license": "CC0-1.0",
+  "kind": "glb",
+  "preview": "preview.png",
+  "model": "model.glb",
+  "camera_presets": [
+    {
+      "id": "wide",
+      "label": "全身",
+      "target": [
+        0,
+        1,
+        0
+      ],
+      "distance": 3.45
+    },
+    {
+      "id": "close",
+      "label": "胸像",
+      "target": [
+        0,
+        1.4,
+        0
+      ],
+      "distance": 1.95
+    }
+  ],
+  "views": {
+    "bust": "close",
+    "pet": "wide",
+    "full_body": "wide"
+  },
+  "rig": {
+    "humanoid": {
+      "hips": "axis.00",
+      "spine": "axis.01",
+      "chest": "axis.02",
+      "neck": "axis.03",
+      "head": "axis.04",
+      "left_upper_arm": "axis.05",
+      "left_lower_arm": "axis.06",
+      "left_hand": "axis.07",
+      "left_upper_leg": "axis.08",
+      "left_lower_leg": "axis.09",
+      "left_foot": "axis.10",
+      "right_upper_arm": "axis.11",
+      "right_lower_arm": "axis.12",
+      "right_hand": "axis.13",
+      "right_upper_leg": "axis.14",
+      "right_lower_leg": "axis.15",
+      "right_foot": "axis.16"
+    },
+    "torso": [
+      {
+        "bone": "axis.01",
+        "weight": 1
+      },
+      {
+        "bone": "axis.02",
+        "weight": 2
+      }
+    ],
+    "face": [
+      {
+        "channel": "blink_left",
+        "morph": "lid_left"
+      },
+      {
+        "channel": "blink_right",
+        "morph": "lid_right"
+      },
+      {
+        "channel": "jaw_open",
+        "morph": "talk"
+      }
+    ]
+  },
+  "toggles": [
+    {
+      "id": "badge",
+      "label": "胸针",
+      "meshes": [
+        "badge"
+      ]
+    }
+  ],
+  "expressions": [
+    {
+      "id": "wink",
+      "label": "眨眼",
+      "morphs": {
+        "lid_left": 1
+      }
+    }
+  ],
+  "actions": [
+    {
+      "id": "greet",
+      "label": "打招呼",
+      "duration": 1.4,
+      "tracks": [
+        {
+          "kind": "rotation",
+          "bone": "axis.04",
+          "keys": [
+            {
+              "t": 0,
+              "degrees": [
+                0,
+                0,
+                0
+              ]
+            },
+            {
+              "t": 0.35,
+              "degrees": [
+                0,
+                0,
+                -13
+              ]
+            },
+            {
+              "t": 0.76,
+              "degrees": [
+                0,
+                0,
+                9
+              ]
+            },
+            {
+              "t": 1.4,
+              "degrees": [
+                0,
+                0,
+                0
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "morph",
+          "morph": "lid_right",
+          "keys": [
+            {
+              "t": 0,
+              "weight": 0
+            },
+            {
+              "t": 0.3,
+              "weight": 1
+            },
+            {
+              "t": 0.52,
+              "weight": 0
+            },
+            {
+              "t": 1.4,
+              "weight": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "pet": {
+    "tap_action": "greet",
+    "idle_actions": [
+      "@wave",
+      "@tilt",
+      "greet"
+    ],
+    "interval_s": 18
+  },
+  "first_person": {
+    "eye_offset_m": [
+      0,
+      0.257,
+      0.323
+    ]
+  },
+  "materials": "materials.json",
+  "physics": "physics.json"
+}

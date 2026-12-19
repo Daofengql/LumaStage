@@ -6,9 +6,37 @@ use winit::dpi::LogicalSize;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 use wry::http::Response;
-use wry::{WebContext, WebView, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 const SETTINGS_HTML: &[u8] = include_bytes!("../../../ui/dist/index.html");
+
+fn resource(path: &str) -> Option<(&'static str, &'static [u8])> {
+    macro_rules! media {
+        ($file:literal) => {
+            include_bytes!(concat!("../../../ui/public/mediapipe/", $file))
+        };
+    }
+    Some(match path {
+        "/index.html" => ("text/html; charset=utf-8", SETTINGS_HTML),
+        "/mediapipe/vision_wasm_module_internal.js" => {
+            ("text/javascript", media!("vision_wasm_module_internal.js"))
+        }
+        "/mediapipe/vision_wasm_module_internal.wasm" => (
+            "application/wasm",
+            media!("vision_wasm_module_internal.wasm"),
+        ),
+        "/mediapipe/pose_landmarker_lite.task" => (
+            "application/octet-stream",
+            media!("pose_landmarker_lite.task"),
+        ),
+        "/mediapipe/face_landmarker.task" => {
+            ("application/octet-stream", media!("face_landmarker.task"))
+        }
+        "/mediapipe/LICENSE.txt" => ("text/plain; charset=utf-8", media!("LICENSE.txt")),
+        "/mediapipe/NOTICE.txt" => ("text/plain; charset=utf-8", media!("NOTICE.txt")),
+        _ => return None,
+    })
+}
 
 pub fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -42,16 +70,22 @@ impl SettingsWindow {
         slot: &mut Option<SettingsWindow>,
         event_loop: &ActiveEventLoop,
         proxy: EventLoopProxy<UserEvent>,
+        preview: bool,
     ) {
         if let Some(sw) = slot.as_ref() {
             crate::window_win32::activate(&sw.window);
             let _ = sw.webview.focus();
             return;
         }
+        let (title, size, min_size) = if preview {
+            ("LumaStage · 面捕预览", (800., 522.), (610., 410.))
+        } else {
+            ("LumaStage · 控制台", (892., 652.), (720., 530.))
+        };
         let mut attrs = WindowAttributes::default()
-            .with_title("LumaStage · 控制台")
-            .with_inner_size(LogicalSize::new(892.0, 652.0))
-            .with_min_inner_size(LogicalSize::new(720.0, 530.0))
+            .with_title(title)
+            .with_inner_size(LogicalSize::<f64>::from(size))
+            .with_min_inner_size(LogicalSize::<f64>::from(min_size))
             .with_decorations(true)
             .with_resizable(true);
         if let Some(ic) = load_winit_icon() {
@@ -70,17 +104,38 @@ impl SettingsWindow {
         let _ = std::fs::create_dir_all(&data_dir);
         let mut web_ctx = WebContext::new(Some(data_dir));
 
-        let p = proxy;
+        let url = format!(
+            "lumastage://localhost/index.html?instance={}{}",
+            std::process::id(),
+            if preview { "&preview" } else { "" }
+        );
+        let p = proxy.clone();
         let built = WebViewBuilder::with_web_context(&mut web_ctx)
-            .with_custom_protocol("lumastage".into(), |_id, _req| {
+            .with_https_scheme(true)
+            .with_browser_accelerator_keys(false)
+            .with_drag_drop_handler(move |event| {
+                // The WebView occupies the client area. Do not navigate to dropped files.
+                if !preview {
+                    if let wry::DragDropEvent::Drop { paths, .. } = event {
+                        let _ = proxy.send_event(UserEvent::Import(paths));
+                    }
+                }
+                true
+            })
+            .with_custom_protocol("lumastage".into(), |_id, req| {
+                let asset = resource(req.uri().path());
+                let (mime, bytes) = asset.unwrap_or(("text/plain", b"Missing asset"));
                 Response::builder()
-                    .header("Content-Type", "text/html; charset=utf-8")
-                    .body(SETTINGS_HTML.to_vec().into())
+                    .status(if asset.is_some() { 200 } else { 404 })
+                    .header("Content-Type", mime)
+                    .header("Cache-Control", "no-store")
+                    .header("Content-Security-Policy", "default-src 'self'; script-src 'self' blob: 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' blob:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:")
+                    .body(std::borrow::Cow::Borrowed(bytes))
                     .unwrap()
             })
-            .with_url("lumastage://localhost/index.html")
+            .with_url(url)
             .with_navigation_handler(|url| {
-                url.starts_with("http://lumastage.localhost/")
+                url.starts_with("https://lumastage.localhost/")
                     || url.starts_with("lumastage://localhost/")
                     || url == "about:blank"
             })
@@ -91,7 +146,7 @@ impl SettingsWindow {
 
         match built {
             Ok(webview) => {
-                log_line("[Settings] WebView2 settings window opened successfully.");
+                log_line(&format!("[Settings] Opened {title}"));
                 crate::window_win32::activate(&window);
                 *slot = Some(SettingsWindow {
                     window,
@@ -107,6 +162,10 @@ impl SettingsWindow {
 
     pub fn id(&self) -> WindowId {
         self.window.id()
+    }
+
+    pub fn toggle_camera(&self) {
+        let _ = self.webview.evaluate_script("window.__toggleCamera()");
     }
 
     pub fn hide(&self) {

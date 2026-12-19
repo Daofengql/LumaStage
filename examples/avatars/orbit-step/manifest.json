@@ -1,0 +1,200 @@
+{
+  "schema_version": 2,
+  "id": "orbit-step",
+  "name": "小轨 · 舞步",
+  "version": "1.0.0",
+  "author": "LumaStage",
+  "license": "CC0-1.0",
+  "kind": "glb",
+  "preview": "preview.png",
+  "model": "model.glb",
+  "camera_presets": [
+    {
+      "id": "wide",
+      "label": "全身",
+      "target": [
+        0,
+        1,
+        0
+      ],
+      "distance": 3.45
+    },
+    {
+      "id": "close",
+      "label": "胸像",
+      "target": [
+        0,
+        1.4,
+        0
+      ],
+      "distance": 1.95
+    },
+    {
+      "id": "angle",
+      "label": "斜侧面",
+      "target": [
+        0,
+        1,
+        0
+      ],
+      "distance": 3.55,
+      "yaw": 0.82,
+      "pitch": 0.18
+    }
+  ],
+  "views": {
+    "bust": "close",
+    "pet": "wide",
+    "full_body": "wide"
+  },
+  "rig": {
+    "humanoid": {
+      "hips": "joint.00",
+      "spine": "joint.01",
+      "chest": "joint.02",
+      "neck": "joint.03",
+      "head": "joint.04",
+      "left_upper_arm": "joint.05",
+      "left_lower_arm": "joint.06",
+      "left_hand": "joint.07",
+      "left_upper_leg": "joint.08",
+      "left_lower_leg": "joint.09",
+      "left_foot": "joint.10",
+      "left_toes": "joint.11",
+      "right_upper_arm": "joint.12",
+      "right_lower_arm": "joint.13",
+      "right_hand": "joint.14",
+      "right_upper_leg": "joint.15",
+      "right_lower_leg": "joint.16",
+      "right_foot": "joint.17",
+      "right_toes": "joint.18"
+    },
+    "torso": [
+      {
+        "bone": "joint.01",
+        "weight": 1
+      },
+      {
+        "bone": "joint.02",
+        "weight": 2
+      }
+    ],
+    "face": [
+      {
+        "channel": "blink_left",
+        "morph": "close_left"
+      },
+      {
+        "channel": "blink_right",
+        "morph": "close_right"
+      },
+      {
+        "channel": "jaw_open",
+        "morph": "voice"
+      }
+    ]
+  },
+  "toggles": [
+    {
+      "id": "badge",
+      "label": "胸针",
+      "meshes": [
+        "badge"
+      ]
+    }
+  ],
+  "expressions": [
+    {
+      "id": "wink",
+      "label": "眨眼",
+      "morphs": {
+        "close_left": 1
+      }
+    }
+  ],
+  "actions": [
+    {
+      "id": "greet",
+      "label": "打招呼",
+      "duration": 1.4,
+      "tracks": [
+        {
+          "kind": "rotation",
+          "bone": "joint.04",
+          "keys": [
+            {
+              "t": 0,
+              "degrees": [
+                0,
+                0,
+                0
+              ]
+            },
+            {
+              "t": 0.35,
+              "degrees": [
+                0,
+                0,
+                -13
+              ]
+            },
+            {
+              "t": 0.76,
+              "degrees": [
+                0,
+                0,
+                9
+              ]
+            },
+            {
+              "t": 1.4,
+              "degrees": [
+                0,
+                0,
+                0
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "morph",
+          "morph": "close_right",
+          "keys": [
+            {
+              "t": 0,
+              "weight": 0
+            },
+            {
+              "t": 0.3,
+              "weight": 1
+            },
+            {
+              "t": 0.52,
+              "weight": 0
+            },
+            {
+              "t": 1.4,
+              "weight": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "pet": {
+    "tap_action": "greet",
+    "idle_actions": [
+      "@wave",
+      "@tilt",
+      "greet"
+    ],
+    "interval_s": 18
+  },
+  "first_person": {
+    "eye_offset_m": [
+      0,
+      0.156,
+      0.243
+    ]
+  }
+}

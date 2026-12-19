@@ -19,6 +19,72 @@ use windows_sys::Win32::{
     },
 };
 
+// A window-bound registration lives only for the duration of first person.
+// Windows routes this hotkey even while the console or another app has focus.
+const EXIT_GLASS_KEY: i32 = 0x4c53;
+unsafe extern "system" fn glasses_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // A button in this display never starts a drag. Do not capture the
+    // desktop pointer or trigger a context menu during a right-click exit.
+    if msg == WM_RBUTTONDOWN {
+        return 0;
+    }
+    if msg == WM_RBUTTONUP || (msg == WM_HOTKEY && wp == EXIT_GLASS_KEY as usize) {
+        // Use the same exit path as Alt+F4. Defer destruction until winit
+        // processes the close request on the event loop.
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        return 0;
+    }
+    if msg == WM_NCDESTROY {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd, EXIT_GLASS_KEY);
+        RemoveWindowSubclass(hwnd, Some(glasses_proc), id);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+pub fn register_glasses_exit(window: &Window) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, MOD_NOREPEAT, MOD_SHIFT, VK_ESCAPE,
+    };
+    let Some(h) = hwnd_of(window) else {
+        return false;
+    };
+    // SAFETY: window creation and teardown both occur on the UI thread.
+    // No pointers or references to Rust state are passed to the subclass.
+    unsafe {
+        if SetWindowSubclass(h, Some(glasses_proc), 1, 0) == 0 {
+            return false;
+        }
+        if RegisterHotKey(
+            h,
+            EXIT_GLASS_KEY,
+            MOD_SHIFT | MOD_NOREPEAT,
+            VK_ESCAPE as u32,
+        ) == 0
+        {
+            // Keep the local right-click exit even if the global shortcut
+            // is in use by another application.
+            return false;
+        }
+    }
+    true
+}
+
+pub fn unregister_glasses_exit(window: &Window) {
+    if let Some(h) = hwnd_of(window) {
+        unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(h, EXIT_GLASS_KEY);
+            RemoveWindowSubclass(h, Some(glasses_proc), 1);
+        }
+    }
+}
+
 fn stage_style(style: u32) -> u32 {
     let frame = WS_CAPTION
         | WS_THICKFRAME
@@ -240,12 +306,12 @@ pub fn choose_avatar(window: &Window) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut filename = vec![0u16; 32768];
-    let filter: Vec<_> = "LumaStage (*.avatar)\0*.avatar\0\0"
-        .encode_utf16()
-        .collect();
+    let title: Vec<_> = "导入角色\0".encode_utf16().collect();
+    let filter: Vec<_> = "角色文件 (*.avatar)\0*.avatar\0\0".encode_utf16().collect();
     let mut dlg: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     dlg.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     dlg.hwndOwner = hwnd_of(window)?;
+    dlg.lpstrTitle = title.as_ptr();
     dlg.lpstrFilter = filter.as_ptr();
     dlg.lpstrFile = filename.as_mut_ptr();
     dlg.nMaxFile = filename.len() as u32;

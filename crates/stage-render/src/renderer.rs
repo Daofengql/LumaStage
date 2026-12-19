@@ -1,4 +1,6 @@
-use crate::camera::{CameraState, LightSettings};
+use crate::camera::{LightSettings, Viewpoint};
+use crate::coverage::{Coverage, Rect};
+use crate::hit_probe::HitProbe;
 use crate::ibl::generate_studio_ibl;
 use crate::material_gpu::{build_materials_and_primitives, GpuMaterial, GpuPrimitive};
 use crate::pipelines::Pipelines;
@@ -13,6 +15,25 @@ use wgpu::util::DeviceExt;
 pub const MAX_BONES: usize = 256;
 pub const SHADOW_SIZE: u32 = 2048;
 pub const MSAA_SAMPLES: u32 = 4;
+
+#[derive(Default)]
+struct FrameCache {
+    skin: Vec<Mat4>,
+    frame: Option<FrameUniforms>,
+    shadow: Option<ShadowUniforms>,
+    post: Option<PostParams>,
+    blur_size: (u32, u32),
+    bloom_threshold: Option<f32>,
+    morph_dirty: bool,
+    draws: Option<Draws>,
+}
+
+struct Draws {
+    hidden: std::collections::HashSet<String>,
+    first_person: bool,
+    shadow: wgpu::RenderBundle,
+    main: wgpu::RenderBundle,
+}
 
 pub struct Renderer {
     pub device: wgpu::Device,
@@ -34,7 +55,9 @@ pub struct Renderer {
     materials: Vec<GpuMaterial>,
     primitives: Vec<GpuPrimitive>,
     bone_scratch: Vec<Mat4>,
-    hit_staging: wgpu::Buffer,
+    cache: FrameCache,
+    hit: HitProbe,
+    coverage: Coverage,
     pub toolbar: [f32; 4],
     pub output_size: (u32, u32),
 }
@@ -48,8 +71,9 @@ impl Renderer {
         height: u32,
         model: &LoadedModel,
     ) -> Self {
-        let ibl_raw = generate_studio_ibl();
-        let (irr_view, pf_view, brdf_view) = upload_ibl(&device, &queue, &ibl_raw);
+        static IBL: std::sync::OnceLock<crate::ibl::IblTextures> = std::sync::OnceLock::new();
+        let ibl_raw = IBL.get_or_init(generate_studio_ibl);
+        let (irr_view, pf_view, brdf_view) = upload_ibl(&device, &queue, ibl_raw);
 
         let linear_clamp = || {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -248,13 +272,7 @@ impl Renderer {
             &matcap_sampler,
             model,
         );
-        let hit_staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hit_staging"),
-            size: 256,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
+        let hit = HitProbe::new(&device);
         Self {
             device,
             queue,
@@ -276,7 +294,9 @@ impl Renderer {
             materials,
             primitives,
             bone_scratch,
-            hit_staging,
+            cache: FrameCache::default(),
+            hit,
+            coverage: Coverage::new(model),
             toolbar: [0.; 4],
         }
     }
@@ -288,6 +308,8 @@ impl Renderer {
         {
             return;
         }
+        self.cache.frame = None;
+        self.hit.reset();
         self.targets = RenderTargets::new(
             &self.device,
             width,
@@ -307,7 +329,7 @@ impl Renderer {
         (self.targets.width, self.targets.height)
     }
 
-    pub fn upload_dirty_morphs(&self, model: &mut LoadedModel) {
+    pub fn upload_dirty_morphs(&mut self, model: &mut LoadedModel) {
         for (pi, prim) in model.primitives.iter_mut().enumerate() {
             if prim.morph_dirty && self.primitives[pi].has_morph {
                 self.queue.write_buffer(
@@ -316,119 +338,242 @@ impl Renderer {
                     bytemuck::cast_slice(&prim.vertices),
                 );
                 prim.morph_dirty = false;
+                self.cache.morph_dirty = true;
             }
         }
     }
 
+    pub fn prepare_eyes(
+        &mut self,
+        model: &LoadedModel,
+        rig: &stage_core::first_person::FirstPersonRig,
+    ) {
+        for (p, source) in self.primitives.iter_mut().zip(&model.primitives) {
+            p.set_eye_indices(&self.device, rig.indices(source));
+        }
+        self.cache.draws = None;
+    }
+    // All draw bindings are immutable. Animation only changes the contents of
+    // existing buffers. Re-record only when the list of visible meshes changes.
+    fn draw_bundle(
+        &self,
+        settings: &LightSettings,
+        first_person: bool,
+        shadow: bool,
+    ) -> wgpu::RenderBundle {
+        let colors = [Some(wgpu::TextureFormat::Rgba16Float)];
+        let mut enc =
+            self.device
+                .create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                    label: Some(if shadow {
+                        "shadow draws"
+                    } else {
+                        "avatar draws"
+                    }),
+                    color_formats: if shadow { &[] } else { &colors },
+                    depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_read_only: false,
+                        stencil_read_only: true,
+                    }),
+                    sample_count: if shadow { 1 } else { MSAA_SAMPLES },
+                    multiview: None,
+                });
+        if shadow {
+            enc.set_pipeline(&self.pipes.shadow_pipe);
+            enc.set_bind_group(0, &self.shadow_bg, &[]);
+        } else {
+            enc.set_bind_group(0, &self.frame_bg, &[]);
+        }
+        let mut pipeline = None;
+        let mut material = None;
+        for p in &self.primitives {
+            if settings.hidden_meshes.contains(&p.mesh_name) {
+                continue;
+            }
+            let Some((buf, count)) = p.draw_indices(first_person) else {
+                continue;
+            };
+            if !shadow {
+                if pipeline != Some(p.double_sided) {
+                    enc.set_pipeline(if p.double_sided {
+                        &self.pipes.pbr_pipe_double
+                    } else {
+                        &self.pipes.pbr_pipe_cull
+                    });
+                    pipeline = Some(p.double_sided);
+                }
+                if material != Some(p.mat_idx) {
+                    enc.set_bind_group(1, &self.materials[p.mat_idx].bind_group, &[]);
+                    material = Some(p.mat_idx);
+                }
+            }
+            enc.set_vertex_buffer(0, p.vb.slice(..));
+            enc.set_index_buffer(buf.slice(..), wgpu::IndexFormat::Uint32);
+            enc.draw_indexed(0..count, 0, 0..1);
+        }
+        enc.finish(&wgpu::RenderBundleDescriptor::default())
+    }
+
+    pub fn hit_result(&mut self, cursor: Option<(i32, i32)>) -> Option<bool> {
+        self.hit.poll(&self.device, cursor)
+    }
+    pub fn request_hit(&mut self, cursor: (i32, i32)) {
+        self.hit.request(cursor);
+    }
+    pub fn reset_hit(&mut self) {
+        self.hit.reset();
+    }
+    pub fn submit(&mut self, enc: wgpu::CommandEncoder) {
+        self.queue.submit([enc.finish()]);
+        self.hit.submitted();
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn render_scene_to_view(
+    pub fn render_scene_to_view<'a>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         target_is_srgb: bool,
         use_linear_pipeline: bool,
         model: &LoadedModel,
-        cam: &CameraState,
+        cam: impl Into<Viewpoint<'a>>,
         settings: &LightSettings,
     ) {
         // Project for the physical output. The final full-screen pass samples
         // the internal buffers in UV space even if their aspect ratio differs.
         let aspect = self.output_size.0 as f32 / self.output_size.1.max(1) as f32;
-        let (view, view_proj, cam_pos) = cam.view_proj(aspect);
-
-        model.skeleton.write_skin_matrices(&mut self.bone_scratch);
-        self.queue
-            .write_buffer(&self.bone_buf, 0, bytemuck::cast_slice(&self.bone_scratch));
-
+        let viewpoint = cam.into();
+        let first_person = matches!(viewpoint, Viewpoint::FirstPerson { .. });
+        let (view, view_proj, cam_pos) = viewpoint.matrices(aspect);
+        let needs_draws =
+            self.cache.draws.as_ref().is_none_or(|d| {
+                d.first_person != first_person || d.hidden != settings.hidden_meshes
+            });
+        if needs_draws {
+            self.cache.draws = Some(Draws {
+                hidden: settings.hidden_meshes.clone(),
+                first_person,
+                shadow: self.draw_bundle(settings, first_person, true),
+                main: self.draw_bundle(settings, first_person, false),
+            });
+        }
+        let draws = self.cache.draws.as_ref().unwrap();
+        let n = model.skeleton.joint_bones.len().min(MAX_BONES);
+        let skin = &mut self.bone_scratch[..n];
+        model.skeleton.write_skin_matrices(skin);
+        let skin_changed = self.cache.skin != skin;
+        if skin_changed {
+            self.queue
+                .write_buffer(&self.bone_buf, 0, bytemuck::cast_slice(skin));
+            self.cache.skin.clear();
+            self.cache.skin.extend_from_slice(skin);
+        }
+        let geometry_changed = skin_changed || needs_draws || self.cache.morph_dirty;
+        self.cache.morph_dirty = false;
         let key_dir = Vec3::new(-0.48, 0.56, 0.67).normalize();
         let fill_dir = Vec3::new(0.70, 0.34, 0.63).normalize();
         let rim_dir = Vec3::new(0.45, 0.32, -0.83).normalize();
-        let center = (model.bounds_max + model.bounds_min) * 0.5;
-        let radius = ((model.bounds_max - model.bounds_min).length() * 0.56).max(0.1);
+        // Device coordinates may be far from the model's authoring origin.
+        // A fixed metric extent avoids shadow zoom as the arms move.
+        let (center, radius) = match viewpoint {
+            Viewpoint::FirstPerson { eyes, .. } => (eyes.position - Vec3::Y * 0.75, 2.1),
+            Viewpoint::Stage(_) => (
+                (model.bounds_max + model.bounds_min) * 0.5,
+                ((model.bounds_max - model.bounds_min).length() * 0.56).max(0.1),
+            ),
+        };
         let light_vp = Mat4::orthographic_rh(-radius, radius, -radius, radius, radius, 5. * radius)
             * Mat4::look_at_rh(center + key_dir * 3. * radius, center, Vec3::Y);
-        self.queue.write_buffer(
-            &self.shadow_ub,
-            0,
-            bytemuck::bytes_of(&ShadowUniforms {
-                light_vp: light_vp.to_cols_array_2d(),
-            }),
-        );
-        self.queue.write_buffer(
-            &self.frame_ub,
-            0,
-            bytemuck::bytes_of(&FrameUniforms {
-                view_proj: view_proj.to_cols_array_2d(),
-                view: view.to_cols_array_2d(),
-                light_vp: light_vp.to_cols_array_2d(),
-                cam_pos: if cam.orthographic {
-                    (cam_pos - cam.target).normalize().extend(0.).to_array()
-                } else {
-                    cam_pos.extend(1.).to_array()
-                },
-                key_dir_int: [key_dir.x, key_dir.y, key_dir.z, settings.key_intensity],
-                key_color: [1.0, 0.96, 0.90, 1.0],
-                fill_dir_int: [fill_dir.x, fill_dir.y, fill_dir.z, settings.fill_intensity],
-                fill_color: [0.82, 0.90, 1.0, 1.0],
-                rim_dir_int: [rim_dir.x, rim_dir.y, rim_dir.z, settings.rim_intensity],
-                ibl_em_shadow: [settings.ibl_intensity, settings.emission_mult, 0.0022, 0.0],
-            }),
-        );
-
-        let (bw, bh) = (self.targets.bloom_w as f32, self.targets.bloom_h as f32);
-        self.queue.write_buffer(
-            &self.bloom_extract_ub,
-            0,
-            bytemuck::bytes_of(&BloomParams {
-                texel_size: [1.0 / bw, 1.0 / bh],
-                threshold: settings.bloom_threshold,
-                dir_x: 0.0,
-                dir_y: 0.0,
-                _pad0: 0.0,
-                _pad1: 0.0,
-                _pad2: 0.0,
-            }),
-        );
-        self.queue.write_buffer(
-            &self.bloom_h_ub,
-            0,
-            bytemuck::bytes_of(&BloomParams {
-                texel_size: [1.0 / bw, 1.0 / bh],
-                threshold: 0.0,
-                dir_x: 1.5,
-                dir_y: 0.0,
-                _pad0: 0.0,
-                _pad1: 0.0,
-                _pad2: 0.0,
-            }),
-        );
-        self.queue.write_buffer(
-            &self.bloom_v_ub,
-            0,
-            bytemuck::bytes_of(&BloomParams {
-                texel_size: [1.0 / bw, 1.0 / bh],
-                threshold: 0.0,
-                dir_x: 0.0,
-                dir_y: 1.5,
-                _pad0: 0.0,
-                _pad1: 0.0,
-                _pad2: 0.0,
-            }),
-        );
-        self.queue.write_buffer(
-            &self.tonemap_ub,
-            0,
-            bytemuck::bytes_of(&PostParams {
-                exposure: settings.exposure,
-                bloom_strength: settings.bloom_strength,
-                bg_mode: settings.bg_mode as u32,
-                output_srgb_encode: if target_is_srgb { 0 } else { 1 },
-                toolbar: self.toolbar,
-            }),
-        );
+        let shadow = ShadowUniforms {
+            light_vp: light_vp.to_cols_array_2d(),
+        };
+        let shadow_changed = self.cache.shadow != Some(shadow);
+        if shadow_changed {
+            self.queue
+                .write_buffer(&self.shadow_ub, 0, bytemuck::bytes_of(&shadow));
+            self.cache.shadow = Some(shadow);
+        }
+        let frame = FrameUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            light_vp: light_vp.to_cols_array_2d(),
+            cam_pos,
+            key_dir_int: key_dir.extend(settings.key_intensity).to_array(),
+            key_color: [1.0, 0.96, 0.90, 1.0],
+            fill_dir_int: fill_dir.extend(settings.fill_intensity).to_array(),
+            fill_color: [0.82, 0.90, 1.0, 1.0],
+            rim_dir_int: rim_dir.extend(settings.rim_intensity).to_array(),
+            ibl_em_shadow: [
+                settings.ibl_intensity,
+                settings.emission_mult,
+                0.0022,
+                f32::from(first_person),
+            ],
+        };
+        let frame_changed = self.cache.frame != Some(frame);
+        if frame_changed {
+            self.queue
+                .write_buffer(&self.frame_ub, 0, bytemuck::bytes_of(&frame));
+            self.cache.frame = Some(frame);
+        }
+        let draw_main = geometry_changed || frame_changed;
+        let glow = !first_person && settings.bloom_strength > 0.;
+        let size = (self.targets.bloom_w, self.targets.bloom_h);
+        let threshold_changed = self.cache.bloom_threshold != Some(settings.bloom_threshold);
+        let post = PostParams {
+            exposure: settings.exposure,
+            bloom_strength: if glow { settings.bloom_strength } else { 0. },
+            bg_mode: if first_person {
+                4
+            } else {
+                settings.bg_mode as u32
+            },
+            output_srgb_encode: u32::from(!target_is_srgb),
+            toolbar: if first_person { [0.; 4] } else { self.toolbar },
+        };
+        if self.cache.post != Some(post) {
+            self.queue
+                .write_buffer(&self.tonemap_ub, 0, bytemuck::bytes_of(&post));
+            self.cache.post = Some(post);
+        }
+        if !glow {
+            self.cache.bloom_threshold = None;
+        } else {
+            let params = |threshold, dir_x, dir_y| BloomParams {
+                texel_size: [1. / size.0 as f32, 1. / size.1 as f32],
+                threshold,
+                dir_x,
+                dir_y,
+                _pad0: 0.,
+                _pad1: 0.,
+                _pad2: 0.,
+            };
+            if self.cache.blur_size != size || threshold_changed {
+                self.queue.write_buffer(
+                    &self.bloom_extract_ub,
+                    0,
+                    bytemuck::bytes_of(&params(settings.bloom_threshold, 0., 0.)),
+                );
+                self.cache.bloom_threshold = Some(settings.bloom_threshold);
+            }
+            if self.cache.blur_size != size {
+                self.queue.write_buffer(
+                    &self.bloom_h_ub,
+                    0,
+                    bytemuck::bytes_of(&params(0., 1.5, 0.)),
+                );
+                self.queue.write_buffer(
+                    &self.bloom_v_ub,
+                    0,
+                    bytemuck::bytes_of(&params(0., 0., 1.5)),
+                );
+                self.cache.blur_size = size;
+            }
+        }
 
         // Pass 1: Shadow map
-        {
+        if geometry_changed || shadow_changed {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow_pass"),
                 color_attachments: &[],
@@ -442,20 +587,11 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            rp.set_pipeline(&self.pipes.shadow_pipe);
-            rp.set_bind_group(0, &self.shadow_bg, &[]);
-            for p in &self.primitives {
-                if settings.hidden_meshes.contains(&p.mesh_name) {
-                    continue;
-                }
-                rp.set_vertex_buffer(0, p.vb.slice(..));
-                rp.set_index_buffer(p.ib.slice(..), wgpu::IndexFormat::Uint32);
-                rp.draw_indexed(0..p.index_count, 0, 0..1);
-            }
+            rp.execute_bundles([&draws.shadow]);
         }
 
         // Pass 2: HDR PBR main pass
-        {
+        if draw_main {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hdr_pbr_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -463,7 +599,7 @@ impl Renderer {
                     resolve_target: Some(&self.targets.hdr_resolve_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -476,28 +612,19 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            rp.set_bind_group(0, &self.frame_bg, &[]);
-            for p in &self.primitives {
-                if settings.hidden_meshes.contains(&p.mesh_name) {
-                    continue;
-                }
-                rp.set_pipeline(if p.double_sided {
-                    &self.pipes.pbr_pipe_double
-                } else {
-                    &self.pipes.pbr_pipe_cull
-                });
-                rp.set_bind_group(1, &self.materials[p.mat_idx].bind_group, &[]);
-                rp.set_vertex_buffer(0, p.vb.slice(..));
-                rp.set_index_buffer(p.ib.slice(..), wgpu::IndexFormat::Uint32);
-                rp.draw_indexed(0..p.index_count, 0, 0..1);
-            }
+            rp.execute_bundles([&draws.main]);
+        }
+        if !first_person {
+            self.hit
+                .copy(encoder, &self.targets.hdr_resolve_tex, self.output_size);
         }
 
         // Pass 3: Foreground-only Bloom
         let draw_fs = |enc: &mut wgpu::CommandEncoder,
                        view: &wgpu::TextureView,
                        pipe: &wgpu::RenderPipeline,
-                       bg: &wgpu::BindGroup| {
+                       bg: &wgpu::BindGroup,
+                       clip: Option<Rect>| {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -511,103 +638,77 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
+            if let Some(Rect(x, y, w, h)) = clip {
+                rp.set_scissor_rect(x, y, w, h);
+            }
             rp.set_pipeline(pipe);
             rp.set_bind_group(0, bg, &[]);
             rp.draw(0..3, 0..1);
         };
-        draw_fs(
-            encoder,
-            &self.targets.bloom_a_view,
-            &self.pipes.bloom_extract_pipe,
-            &self.targets.bloom_extract_bg,
-        );
-        for _ in 0..2 {
-            draw_fs(
-                encoder,
-                &self.targets.bloom_b_view,
-                &self.pipes.bloom_blur_pipe,
-                &self.targets.bloom_h_bg,
-            );
+        if glow && (draw_main || threshold_changed) {
+            // Two separable blur iterations, 4.85 texels each, plus filtering.
+            let clip = Some(self.coverage.rect(skin, view_proj, size.0, size.1, 13));
             draw_fs(
                 encoder,
                 &self.targets.bloom_a_view,
-                &self.pipes.bloom_blur_pipe,
-                &self.targets.bloom_v_bg,
+                &self.pipes.bloom_extract_pipe,
+                &self.targets.bloom_extract_bg,
+                clip,
             );
+            for _ in 0..2 {
+                draw_fs(
+                    encoder,
+                    &self.targets.bloom_b_view,
+                    &self.pipes.bloom_blur_pipe,
+                    &self.targets.bloom_h_bg,
+                    clip,
+                );
+                draw_fs(
+                    encoder,
+                    &self.targets.bloom_a_view,
+                    &self.pipes.bloom_blur_pipe,
+                    &self.targets.bloom_v_bg,
+                    clip,
+                );
+            }
         }
-
         // Pass 4: ACES Tonemap + Background compositing
         let tm_pipe = if use_linear_pipeline {
             &self.pipes.tonemap_pipe_linear
         } else {
             &self.pipes.tonemap_pipe_srgb
         };
-        draw_fs(encoder, target_view, tm_pipe, &self.targets.tonemap_bg);
-    }
-
-    pub fn sample_hit_alpha(&self, x: i32, y: i32) -> bool {
-        let (ow, oh) = self.output_size;
-        if x < 0 || y < 0 || x >= ow as i32 || y >= oh as i32 {
-            return false;
-        }
-        let x = (x as u32 * self.targets.width / ow) as i32;
-        let y = (y as u32 * self.targets.height / oh) as i32;
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hit_probe"),
-            });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.targets.hdr_resolve_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: x as u32,
-                    y: y as u32,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.hit_staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(1),
-                },
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
+        draw_fs(
+            encoder,
+            target_view,
+            tm_pipe,
+            &self.targets.tonemap_bg,
+            None,
         );
-        self.queue.submit(Some(enc.finish()));
-        let slice = self.hit_staging.slice(..8);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        let hit = if rx.recv().ok().and_then(|r| r.ok()).is_some() {
-            let data = slice.get_mapped_range();
-            let a_bits = u16::from_le_bytes([data[6], data[7]]);
-            drop(data);
-            (0x3000..0x7c00).contains(&a_bits)
-        } else {
-            true
-        };
-        self.hit_staging.unmap();
-        hit
     }
 
-    pub fn render_to_png(
+    pub fn render_to_png<'a>(
         &mut self,
         path: &Path,
         model: &LoadedModel,
-        cam: &CameraState,
+        cam: impl Into<Viewpoint<'a>>,
         settings: &LightSettings,
     ) -> anyhow::Result<()> {
+        let img = self.render_to_image(model, cam, settings)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        img.save(path)?;
+        Ok(())
+    }
+
+    /// Synchronous readback for offline verification only.
+    pub fn render_to_image<'a>(
+        &mut self,
+        model: &LoadedModel,
+        cam: impl Into<Viewpoint<'a>>,
+        settings: &LightSettings,
+    ) -> anyhow::Result<image::RgbaImage> {
         let (w, h) = self.output_size;
         let off_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("off_out"),
@@ -658,7 +759,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(Some(enc.finish()));
+        self.submit(enc);
         let slice = read_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -677,12 +778,6 @@ impl Renderer {
         }
         drop(mapped);
         read_buf.unmap();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let img: image::RgbaImage = image::ImageBuffer::from_raw(w, h, pixels)
-            .ok_or_else(|| anyhow::anyhow!("bad image buffer"))?;
-        img.save(path)?;
-        Ok(())
+        image::RgbaImage::from_raw(w, h, pixels).ok_or_else(|| anyhow::anyhow!("bad image buffer"))
     }
 }

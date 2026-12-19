@@ -1,13 +1,13 @@
 use stage_core::Vertex;
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ShadowUniforms {
     pub light_vp: [[f32; 4]; 4],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct FrameUniforms {
     pub view_proj: [[f32; 4]; 4],
     pub view: [[f32; 4]; 4],
@@ -22,7 +22,7 @@ pub struct FrameUniforms {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct MatUniforms {
     pub params0: [f32; 4],
     pub params1: [f32; 4],
@@ -31,7 +31,7 @@ pub struct MatUniforms {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BloomParams {
     pub texel_size: [f32; 2],
     pub threshold: f32,
@@ -43,7 +43,7 @@ pub struct BloomParams {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PostParams {
     pub exposure: f32,
     pub bloom_strength: f32,

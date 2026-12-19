@@ -31,6 +31,7 @@ function open(){
   nextTick(reveal)
 }
 function select(i:number){
+  if(!props.options[i])return
   close()
   button.value?.focus({preventScroll:true})
   emit('select',props.options[i].key)
@@ -62,7 +63,7 @@ onUnmounted(()=>{
 <button ref="button" class="picker" role="combobox" :aria-label="label" :aria-controls="menuId"
   :aria-expanded="expanded" :aria-activedescendant="expanded?menuId+'-'+highlighted:undefined"
   @click="expanded?close():open()" @keydown="keydown">
-  {{chosen?.label??fallback}}<ChevronDown :class="{up:expanded}"/>
+  <span :title="chosen?.label??fallback">{{chosen?.label??fallback}}</span><ChevronDown :class="{up:expanded}"/>
 </button>
 <Teleport to="body">
   <div v-if="expanded" :id="menuId" role="listbox" ref="menu" :aria-label="label" :style="position" class="choices">
@@ -70,7 +71,7 @@ onUnmounted(()=>{
       <small v-if="item.group && options[i-1]?.group!==item.group">{{item.group}}</small>
       <div :id="menuId+'-'+i" role="option" :aria-selected="item.key===value" :class="{hover:i===highlighted}"
         @pointermove="highlighted=i" @mousedown.prevent @click="select(i)">
-        {{item.label}}<Check v-if="item.key===value"/>
+        <span :title="item.label">{{item.label}}</span><Check v-if="item.key===value"/>
       </div>
     </template>
   </div>
@@ -78,6 +79,7 @@ onUnmounted(()=>{
 </template>
 <style scoped>
 .picker{min-height:36px;justify-content:space-between;font-variant-numeric:tabular-nums;width:222px;max-width:100%}
+.picker span,[role=option] span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .picker[aria-expanded=true]{border-color:var(--accent)}
 .picker svg{color:var(--muted)}.up{transform:rotate(180deg)}
 .choices{position:fixed;z-index:10;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;

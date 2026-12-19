@@ -10,6 +10,7 @@ pub enum ColliderKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColliderConfig {
     pub id: String,
     pub bone: Option<String>,
@@ -23,6 +24,7 @@ pub struct ColliderConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhysBoneConfig {
     pub label: String,
     pub root_bone: String,
@@ -41,6 +43,7 @@ pub struct PhysBoneConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstraintConfig {
     pub target: String,
     pub source: String,
@@ -48,6 +51,7 @@ pub struct ConstraintConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhysicsConfig {
     pub version: u32,
     pub colliders: Vec<ColliderConfig>,

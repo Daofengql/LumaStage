@@ -22,6 +22,7 @@ __pycache__/
 *.blend
 *.blend1
 /scripts/export_assets.py
+!/examples/avatars/**/*.glb
 
 # Local settings and editor files
 .env
@@ -31,3 +32,4 @@ __pycache__/
 Thumbs.db
 *.tmp
 *.swp
+/ui/dist/mediapipe/

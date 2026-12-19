@@ -1,11 +1,36 @@
 use serde::Deserialize;
 
+/// Explicit ownership distinguishes an absent input from a measured zero.
+/// A camera supplies the complete face. Other senders may supply only expressions.
+#[derive(Clone, Copy, Debug)]
+pub struct FaceSignals {
+    pub head: bool,
+    pub blink: bool,
+}
+
+impl Default for FaceSignals {
+    fn default() -> Self {
+        Self {
+            head: true,
+            blink: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FaceFrame {
+    #[serde(skip)]
+    pub body_only: bool,
+    #[serde(skip)]
+    pub signals: FaceSignals,
+    #[serde(skip)]
+    pub pose: crate::body::Pose,
     pub yaw: f32,
     pub pitch: f32,
     pub roll: f32,
+    pub body_roll: f32,
+    pub body_yaw: f32,
     pub eye_blink_l: f32,
     pub eye_blink_r: f32,
     pub gaze_x: f32,
@@ -14,6 +39,8 @@ pub struct FaceFrame {
     pub smile: f32,
     pub brow_up: f32,
     pub brow_angry: f32,
+    /// Raise left/right, then lower left/right.
+    pub brow_sides: Option<[f32; 4]>,
     pub snarl: f32,
     pub conf: f32,
     pub morphs: std::collections::HashMap<String, f32>,
@@ -58,7 +85,8 @@ impl OneEuro {
         let edx = a_d * dx + (1.0 - a_d) * self.dx_prev;
         let cutoff = (self.min_cutoff / smoothing_scale.max(0.25)) + self.beta * edx.abs();
         let a = Self::alpha(cutoff, dt);
-        let fx = a * x + (1.0 - a) * self.x_prev;
+        // Interpolate the difference so a constant signal stays exactly constant.
+        let fx = self.x_prev + a * (x - self.x_prev);
         self.x_prev = fx;
         self.dx_prev = edx;
         fx
@@ -119,6 +147,12 @@ fn decode_osc(buf: &[u8], frame: &mut FaceFrame, depth: u8) -> bool {
         else {
             return false;
         };
+        if matches!(
+            name.as_str(),
+            "Blink_L" | "EyeBlinkLeft" | "Blink_R" | "EyeBlinkRight" | "Blink"
+        ) {
+            frame.signals.blink = true;
+        }
         match name.as_str() {
             "Blink_L" | "EyeBlinkLeft" => frame.eye_blink_l = val,
             "Blink_R" | "EyeBlinkRight" => frame.eye_blink_r = val,
@@ -130,7 +164,7 @@ fn decode_osc(buf: &[u8], frame: &mut FaceFrame, depth: u8) -> bool {
             "Joy" | "Fun" | "Happy" => frame.smile = val,
             "Angry" => frame.brow_angry = val,
             "Sorrow" => frame.brow_up = val,
-            _ => {}
+            _ => return false,
         }
         frame.conf = 1.0;
         return true;
@@ -139,14 +173,13 @@ fn decode_osc(buf: &[u8], frame: &mut FaceFrame, depth: u8) -> bool {
         let Some(bone) = read_osc_str(buf, &mut pos) else {
             return false;
         };
-        if bone != "Head" {
+        let (Some(_), Some(_), Some(_)) = (
+            read_osc_f32(buf, &mut pos),
+            read_osc_f32(buf, &mut pos),
+            read_osc_f32(buf, &mut pos),
+        ) else {
             return false;
-        }
-        let (_px, _py, _pz) = (
-            read_osc_f32(buf, &mut pos),
-            read_osc_f32(buf, &mut pos),
-            read_osc_f32(buf, &mut pos),
-        );
+        };
         let (Some(qx), Some(qy), Some(qz), Some(qw)) = (
             read_osc_f32(buf, &mut pos),
             read_osc_f32(buf, &mut pos),
@@ -159,11 +192,23 @@ fn decode_osc(buf: &[u8], frame: &mut FaceFrame, depth: u8) -> bool {
         if !(0.0001..=10.).contains(&rotation.length_squared()) {
             return false;
         }
-        let (yaw, pitch, roll) = rotation.normalize().to_euler(glam::EulerRot::YXZ);
-        frame.yaw = yaw;
-        frame.pitch = pitch;
-        frame.roll = roll;
-        frame.conf = 1.0;
+        // HumanBodyBones names use PascalCase, our roles use snake_case.
+        // Reflect Unity X to place anatomical left on screen right.
+        let name = bone
+            .chars()
+            .enumerate()
+            .fold(String::new(), |mut name, (i, c)| {
+                if i > 0 && c.is_ascii_uppercase() {
+                    name.push('_')
+                }
+                name.push(c.to_ascii_lowercase());
+                name
+            });
+        let Ok(role) = serde_json::from_value::<crate::body::Joint>(name.into()) else {
+            return false;
+        };
+        frame.pose.space = crate::body::Space::LocalAbsolute;
+        frame.pose.joints.insert(role, [qx, -qy, -qz, qw]);
         return true;
     }
     false
@@ -179,6 +224,16 @@ mod tests {
         assert_eq!(f.filter(0.0, 1.0 / 60.0, 1.0), 0.0);
         let v1 = f.filter(1.0, 1.0 / 60.0, 1.0);
         assert!(v1 > 0.0 && v1 < 1.0);
+    }
+
+    #[test]
+    fn one_euro_does_not_move_a_constant_signal() {
+        let mut filter = OneEuro::new(2.2, 0.12);
+        for fps in [30, 60, 120, 240] {
+            for _ in 0..100 {
+                assert_eq!(filter.filter(0.8, 1. / fps as f32, 1.), 0.8);
+            }
+        }
     }
 
     #[test]
@@ -198,6 +253,65 @@ mod tests {
         for data in [b"/\0".as_slice(), b"#bundle\0", b"/VMC/Ext/Bone/Pos\0"] {
             assert!(!parse_osc_packet(data, &mut FaceFrame::default()));
         }
+    }
+    #[test]
+    fn vmc_bone_preserves_the_face_and_converts_unity_handedness() {
+        let mut data = Vec::new();
+        for field in ["/VMC/Ext/Bone/Pos", ",sfffffff", "LeftUpperArm"] {
+            data.extend_from_slice(field.as_bytes());
+            data.push(0);
+            data.resize(data.len().next_multiple_of(4), 0);
+        }
+        for value in [0_f32, 0., 0., 0.1, 0.2, 0.3, 0.9] {
+            data.extend(value.to_be_bytes());
+        }
+        let mut frame = FaceFrame {
+            smile: 0.7,
+            ..Default::default()
+        };
+        assert!(parse_osc_packet(&data, &mut frame));
+        assert_eq!(frame.smile, 0.7);
+        assert_eq!(frame.conf, 0.);
+        assert_eq!(
+            frame.pose.joints[&crate::body::Joint::LeftUpperArm],
+            [0.1, -0.2, -0.3, 0.9]
+        );
+        assert!(!parse_osc_packet(&data[..data.len() - 1], &mut frame));
+    }
+    #[test]
+    fn vmc_head_and_blend_share_a_bundle_without_losing_local_rotation() {
+        let mut packet = b"#bundle\0".to_vec();
+        packet.extend(1_u64.to_be_bytes());
+        let mut head = Vec::new();
+        for field in ["/VMC/Ext/Bone/Pos", ",sfffffff", "Head"] {
+            head.extend_from_slice(field.as_bytes());
+            head.push(0);
+            head.resize(head.len().next_multiple_of(4), 0);
+        }
+        for value in [0_f32, 0., 0., 0., 0., 0.6, 0.8] {
+            head.extend(value.to_be_bytes());
+        }
+        let mut blend = b"/VMC/Ext/Blend/Val\0\0,sf\0JawOpen\0".to_vec();
+        blend.extend(0.5_f32.to_be_bytes());
+        for part in [head, blend] {
+            packet.extend((part.len() as u32).to_be_bytes());
+            packet.extend(part);
+        }
+        let mut frame = FaceFrame {
+            signals: FaceSignals {
+                head: false,
+                blink: false,
+            },
+            ..Default::default()
+        };
+        assert!(parse_osc_packet(&packet, &mut frame));
+        assert_eq!(
+            frame.pose.joints[&crate::body::Joint::Head],
+            [0., 0., -0.6, 0.8]
+        );
+        assert_eq!(frame.pose.space, crate::body::Space::LocalAbsolute);
+        assert_eq!(frame.jaw_open, 0.5);
+        assert!(!frame.signals.head && !frame.signals.blink);
     }
     #[test]
     fn physics_config_roundtrip() {

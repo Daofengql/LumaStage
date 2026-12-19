@@ -85,6 +85,7 @@ enum DragTarget {
     Pan,
     Orbit,
     Handle((f32, f32)),
+    Pet((i32, i32)),
 }
 impl DragTarget {
     fn stage(button: MouseButton) -> Option<Self> {
@@ -101,7 +102,7 @@ impl DragTarget {
                 cam.yaw -= dx * 0.008;
                 cam.pitch = (cam.pitch + dy * 0.006).clamp(-1.45, 1.45);
             }
-            Self::Handle(_) => {}
+            Self::Handle(_) | Self::Pet(_) => {}
         }
     }
 }
@@ -135,9 +136,21 @@ impl Drag {
         Some(delta)
     }
 }
+fn timestamp(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+enum PendingChange {
+    Switch(Box<Scene>),
+    Quit,
+}
 struct Runtime {
     proxy: EventLoopProxy<UserEvent>,
     window: Arc<Window>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    glasses: crate::glasses::Glasses,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
@@ -145,7 +158,16 @@ struct Runtime {
     scene: Option<Scene>,
     catalog: Vec<Entry>,
     console: Option<SettingsWindow>,
+    preview: Option<SettingsWindow>,
     tray: Option<AppTray>,
+    console_ready: bool,
+    pending_camera_toggle: bool,
+    saved_preset: Value,
+    saved_at: u64,
+    save_revision: u64,
+    save_error: String,
+    pending: Option<PendingChange>,
+    quitting: bool,
     input: ExternalInput,
     loading: bool,
     visible: bool,
@@ -244,6 +266,9 @@ impl ApplicationHandler<UserEvent> for Launcher {
         let mut r = Runtime {
             proxy: self.proxy.clone(),
             window,
+            instance,
+            adapter,
+            glasses: crate::glasses::Glasses::load(),
             surface,
             config,
             device,
@@ -251,8 +276,17 @@ impl ApplicationHandler<UserEvent> for Launcher {
             scene: None,
             catalog,
             console: None,
+            preview: None,
             tray: init_tray(self.proxy.clone()),
-            input: ExternalInput::bind(11574, 39539),
+            console_ready: false,
+            pending_camera_toggle: false,
+            saved_preset: Value::Null,
+            saved_at: 0,
+            save_revision: 0,
+            save_error: String::new(),
+            pending: None,
+            quitting: false,
+            input: ExternalInput::listen(),
             loading: false,
             visible: false,
             over_handle: false,
@@ -285,6 +319,12 @@ impl ApplicationHandler<UserEvent> for Launcher {
         };
         match event {
             UserEvent::Open => r.open(el),
+            UserEvent::ExitGlasses => r.exit_glasses(),
+            UserEvent::Pet | UserEvent::Lock | UserEvent::Top | UserEvent::Visibility
+                if r.glasses.output.is_some() =>
+            {
+                return
+            }
             UserEvent::Visibility => {
                 if r.scene.is_some() {
                     r.show(!r.visible);
@@ -292,8 +332,15 @@ impl ApplicationHandler<UserEvent> for Launcher {
                     r.open(el);
                 }
             }
+            UserEvent::Pet => {
+                if let Some(s) = &r.scene {
+                    r.set_pet(!s.preset.pet_mode)
+                } else {
+                    r.open(el)
+                }
+            }
             UserEvent::Top => {
-                if let Some(s) = &mut r.scene {
+                if let Some(s) = r.scene.as_mut().filter(|s| !s.preset.pet_mode) {
                     s.preset.always_on_top = !s.preset.always_on_top;
                     window_win32::pin_stage(&r.window, s.preset.always_on_top);
                 }
@@ -303,69 +350,61 @@ impl ApplicationHandler<UserEvent> for Launcher {
                     r.set_locked(!s.preset.presentation);
                 }
             }
-            UserEvent::Quit => el.exit(),
+            UserEvent::Camera => {
+                if r.console_ready {
+                    if let Some(console) = &r.console {
+                        console.toggle_camera();
+                    }
+                } else {
+                    r.pending_camera_toggle = !r.pending_camera_toggle;
+                    if r.console.is_none() {
+                        r.open(el);
+                        if r.console.is_none() {
+                            r.pending_camera_toggle = false;
+                            if let Some(t) = &r.tray {
+                                t.camera_state(false);
+                            }
+                        }
+                    }
+                }
+            }
+            UserEvent::Quit => r.request_quit(el),
+            UserEvent::Import(mut paths) => {
+                if paths.len() == 1 {
+                    r.load(paths.remove(0), true);
+                } else if !paths.is_empty() {
+                    r.notice = "请每次拖入一个角色文件。".into();
+                }
+            }
             UserEvent::UiIpc(msg) => {
-                if let Ok(v) = serde_json::from_str(&msg) {
+                if let Ok(mut v) = serde_json::from_str::<Value>(&msg) {
+                    // Camera frames arrive up to 30 times/s. Skip full console sync per frame.
+                    if v["type"] == "cameraFrame" {
+                        r.input
+                            .body
+                            .camera(serde_json::from_value(v["body"].take()).ok());
+                        if let Ok(frame) = serde_json::from_value(v["frame"].take()) {
+                            r.input.camera_frame(frame);
+                        }
+                        return;
+                    }
                     r.command(el, v);
                 }
             }
             UserEvent::Loaded(result) => {
                 r.loading = false;
+                if matches!(r.pending, Some(PendingChange::Quit)) || r.quitting {
+                    r.sync();
+                    return;
+                }
                 match *result {
-                    Ok(mut s) => {
-                        r.save();
-                        s.restore();
-                        if let Some(bg) = r.bg.take() {
-                            s.preset.bg_mode = bg;
-                            s.apply();
-                        }
-                        if let Err(e) = std::fs::write(library::active(), &s.entry.id) {
-                            log_line(&e.to_string());
-                        }
-                        let p = &s.preset;
-                        let _ = r.window.request_inner_size(PhysicalSize::new(
-                            p.win_w.clamp(320, 3840),
-                            p.win_h.clamp(320, 3840),
-                        ));
-                        let pos = PhysicalPosition::new(p.win_x, p.win_y);
-                        if r.window.available_monitors().any(|m| {
-                            let o = m.position();
-                            let b = m.size();
-                            pos.x >= o.x
-                                && pos.x < o.x + b.width as i32 - 100
-                                && pos.y >= o.y
-                                && pos.y < o.y + b.height as i32 - 100
-                        }) {
-                            r.window.set_outer_position(pos);
-                        } else {
-                            ipc_handler::center(&r.window);
-                        }
-                        window_win32::enable_dwm_transparency(
-                            &r.window,
-                            p.bg_mode == BgMode::Transparent,
-                        );
-                        r.catalog.retain(|x| x.id != s.entry.id);
-                        r.catalog.push(s.entry.clone());
-                        r.catalog.sort_by(|a, b| a.name.cmp(&b.name));
-                        r.notice.clear();
-                        r.input.reset();
-                        r.gaze = (0., 0.);
-                        s.resize(r.config.width, r.config.height);
-                        log_line(&format!("Loaded {}", s.entry.id));
-                        r.scene = Some(s);
-                        r.show(true);
-                        r.sync_catalog();
-                        if let Some(sw) = &r.console {
-                            if sw.window.is_visible() == Some(true)
-                                && sw.window.is_minimized() != Some(true)
-                            {
-                                window_win32::activate(&sw.window);
-                            }
-                        }
+                    Ok(s) => {
+                        r.pending = Some(PendingChange::Switch(Box::new(s)));
+                        r.resolve_change(el, false);
                     }
                     Err(e) => {
-                        r.notice = format!("无法加载模型 · {e:#}");
-                        log_line(&r.notice);
+                        log_line(&format!("Opening avatar failed: {e:#}"));
+                        r.notice = library::open_error(&e);
                         r.open(el);
                     }
                 }
@@ -377,22 +416,73 @@ impl ApplicationHandler<UserEvent> for Launcher {
         let Some(r) = &mut self.runtime else {
             return;
         };
+        if let Some(output) = r.glasses.output.as_mut().filter(|o| o.window.id() == id) {
+            match e {
+                WindowEvent::CloseRequested
+                | WindowEvent::MouseInput {
+                    button: MouseButton::Right,
+                    state: ElementState::Released,
+                    ..
+                } => {
+                    // Leave the native window procedure before destroying its
+                    // swapchain or handing focus back to the stage.
+                    let _ = r.proxy.send_event(UserEvent::ExitGlasses);
+                }
+                WindowEvent::KeyboardInput { event: k, .. }
+                    if k.state.is_pressed()
+                        && !k.repeat
+                        && k.physical_key == PhysicalKey::Code(KeyCode::Escape) =>
+                {
+                    let _ = r.proxy.send_event(UserEvent::ExitGlasses);
+                }
+                WindowEvent::Resized(size) => {
+                    if let Some(scene) = &mut r.scene {
+                        output.resize(scene, size);
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let Some(scene) = &mut r.scene {
+                        output.render(scene, &mut r.input, r.glasses.calibration);
+                        el.set_control_flow(ControlFlow::WaitUntil(output.clock.next));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let WindowEvent::DroppedFile(path) = e {
             r.load(path, true);
             return;
         }
-        if let Some(sw) = r.console.as_ref().filter(|s| s.id() == id) {
+        if r.preview.as_ref().is_some_and(|w| w.id() == id) {
             if matches!(e, WindowEvent::CloseRequested) {
-                if r.tray.is_some() {
-                    sw.hide();
-                    r.save();
-                } else {
-                    el.exit();
+                r.preview = None;
+                if let Some(console) = &r.console {
+                    console.sync_json(r#"{"previewOpen":false}"#);
                 }
             }
             return;
         }
-        if r.window.id() != id {
+        if r.console.as_ref().is_some_and(|s| s.id() == id) {
+            if matches!(e, WindowEvent::CloseRequested) {
+                if r.tray.is_some() {
+                    if r.pending.is_none() {
+                        r.save_if_changed();
+                        if r.save_error.is_empty() {
+                            if let Some(console) = &r.console {
+                                console.hide();
+                            }
+                        } else {
+                            r.sync();
+                        }
+                    }
+                } else {
+                    r.request_quit(el);
+                }
+            }
+            return;
+        }
+        if r.window.id() != id || r.glasses.output.is_some() {
             return;
         }
         match e {
@@ -439,15 +529,28 @@ impl ApplicationHandler<UserEvent> for Launcher {
                 }
             }
             let commands = r.input.poll();
-            if let Some(s) = &mut r.scene {
+            if let Some(s) = r.scene.as_mut().filter(|_| r.glasses.output.is_none()) {
                 for c in commands {
                     s.control(c);
                 }
             }
-            if r.last_sync.elapsed() > Duration::from_millis(500) {
+            if r.glasses.flush(false) || r.last_sync.elapsed() > Duration::from_millis(500) {
+                if r.glasses
+                    .output
+                    .as_ref()
+                    .is_some_and(|o| !o.connected(&r.window))
+                {
+                    r.exit_glasses();
+                    r.notice = "屏幕已断开，已退出第一视角。".into();
+                }
                 r.sync();
             }
-            if r.visible && !r.window.is_minimized().unwrap_or(false) {
+            if let Some(output) = &r.glasses.output {
+                if Instant::now() >= output.clock.next {
+                    output.window.request_redraw();
+                }
+                el.set_control_flow(ControlFlow::WaitUntil(output.clock.next));
+            } else if r.visible && !r.window.is_minimized().unwrap_or(false) {
                 if Instant::now() >= r.clock.next {
                     r.window.request_redraw();
                 }
@@ -460,19 +563,155 @@ impl ApplicationHandler<UserEvent> for Launcher {
         }
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        if let Some(r) = &mut self.runtime {
-            r.save();
+        if let Some(r) = self.runtime.as_mut().filter(|r| !r.quitting) {
+            r.glasses.flush(true);
+            r.save_if_changed();
         }
     }
 }
 impl Runtime {
+    fn enter_glasses(&mut self, el: &ActiveEventLoop, display: &str) {
+        if self.glasses.output.is_some() || self.loading || self.pending.is_some() {
+            return;
+        }
+        let Some(scene) = &mut self.scene else { return };
+        if self.input.body.first_person().is_none() {
+            self.notice = "请先连接能追踪头部的 3D 动捕设备。".into();
+            return;
+        }
+        match crate::glasses::Output::open(
+            el,
+            display,
+            &self.window,
+            &self.instance,
+            &self.adapter,
+            scene,
+        ) {
+            Ok(output) => {
+                self.notice.clear();
+                self.drag = None;
+                self.click_start = None;
+                self.last_click = None;
+                self.window.set_visible(false);
+                self.glasses.output = Some(output);
+                if self.trace {
+                    log_line("Activated first-person display");
+                }
+            }
+            Err(e) => {
+                log_line(&format!("First-person output failed: {e:#}"));
+                self.notice = "无法打开第一视角。请确认屏幕已连接，角色支持第一视角。".into();
+            }
+        }
+    }
+    fn exit_glasses(&mut self) {
+        let Some(output) = self.glasses.output.take() else {
+            return;
+        };
+        if self.trace {
+            log_line("Releasing first-person display");
+        }
+        window_win32::unregister_glasses_exit(&output.window);
+        output.window.set_cursor_visible(true);
+        // Let the final presentation finish before destroying the swapchain.
+        // Do this once on transition, never in the regular frame loop.
+        output.window.set_visible(false);
+        self.device.poll(wgpu::Maintain::Wait);
+        output.window.set_fullscreen(None);
+        drop(output);
+        let size = self.window.inner_size();
+        if size.width > 0
+            && size.height > 0
+            && (size.width, size.height) != (self.config.width, self.config.height)
+        {
+            self.config.width = size.width;
+            self.config.height = size.height;
+            self.surface.configure(&self.device, &self.config);
+        }
+        if let Some(scene) = &mut self.scene {
+            scene.resize(self.config.width, self.config.height);
+            scene.apply();
+            // Drop the per-frame first-person transforms before the stage
+            // uses head position for its cursor and animation layers.
+            let skeleton = &mut scene.avatar.model.skeleton;
+            skeleton.reset_to_rest();
+            skeleton.update_world_matrices();
+        }
+        self.last_frame = Instant::now();
+        self.show(self.visible);
+        if self.trace {
+            log_line("Restored stage window");
+        }
+        if let Some(sw) = &self.console {
+            if sw.window.is_visible() == Some(true) && sw.window.is_minimized() != Some(true) {
+                window_win32::activate(&sw.window);
+            }
+        }
+    }
     fn open(&mut self, el: &ActiveEventLoop) {
-        SettingsWindow::open_or_focus(&mut self.console, el, self.proxy.clone());
+        SettingsWindow::open_or_focus(&mut self.console, el, self.proxy.clone(), false);
         self.sync_catalog();
         self.sync();
     }
+    fn snapshot(&self) -> Option<crate::app_preset::AppPreset> {
+        let mut p = self.scene.as_ref()?.preset.clone();
+        if self.window.is_minimized() != Some(true) {
+            let pos = self.window.outer_position().ok().map(|p| [p.x, p.y]);
+            let size = self.window.inner_size();
+            if size.width > 0 && size.height > 0 {
+                p.capture_window(pos, [size.width, size.height]);
+            }
+        }
+        Some(p)
+    }
+    fn place_stage(&mut self) {
+        let Some(s) = &mut self.scene else { return };
+        let p = &s.preset;
+        let [w, h] = p.window_size();
+        let _ = self.window.request_inner_size(PhysicalSize::new(w, h));
+        let pos = p.position().filter(|&[x, y]| {
+            self.window.available_monitors().any(|m| {
+                let o = m.position();
+                let b = m.size();
+                x >= o.x
+                    && x < o.x + b.width as i32 - 100
+                    && y >= o.y
+                    && y < o.y + b.height as i32 - 100
+            })
+        });
+        if let Some([x, y]) = pos {
+            self.window.set_outer_position(PhysicalPosition::new(x, y));
+        } else if let Some(m) = self.window.current_monitor().filter(|_| p.pet_mode) {
+            let o = m.position();
+            self.window.set_outer_position(PhysicalPosition::new(
+                o.x + m.size().width.saturating_sub(w + 36) as i32,
+                o.y + m.size().height.saturating_sub(h + 88) as i32,
+            ));
+        } else {
+            ipc_handler::center(&self.window);
+        }
+        window_win32::enable_dwm_transparency(&self.window, p.background() == BgMode::Transparent);
+        s.resize(w, h);
+    }
+    fn set_pet(&mut self, enabled: bool) {
+        let Some(mut p) = self.snapshot() else { return };
+        if p.pet_mode == enabled {
+            return;
+        }
+        p.pet_mode = enabled;
+        if let Some(s) = &mut self.scene {
+            s.preset = p;
+            s.idle_pet(0., true);
+            s.apply();
+        }
+        self.place_stage();
+        self.show(true);
+    }
     fn set_locked(&mut self, locked: bool) {
         let Some(s) = &mut self.scene else { return };
+        if s.preset.pet_mode {
+            return;
+        }
         s.preset.presentation = locked;
         self.drag = None;
         self.click_start = None;
@@ -496,14 +735,19 @@ impl Runtime {
                 self.window.set_minimized(false);
             }
             if let Some(s) = &self.scene {
-                window_win32::pin_stage(&self.window, s.preset.always_on_top);
-                self.set_locked(s.preset.presentation);
+                window_win32::pin_stage(&self.window, s.preset.pinned());
+                self.through = s.preset.locked();
+                window_win32::set_click_through(&self.window, self.through);
             }
             self.window.request_redraw();
         }
     }
     fn load(&mut self, path: PathBuf, import: bool) {
-        if self.loading {
+        if self.glasses.output.is_some() {
+            self.notice = "请先退出第一视角，再切换角色。".into();
+            return;
+        }
+        if self.loading || self.pending.is_some() {
             return;
         }
         self.loading = true;
@@ -523,19 +767,106 @@ impl Runtime {
             let _ = proxy.send_event(UserEvent::Loaded(Box::new(result)));
         });
     }
-    fn save(&mut self) {
-        if let Some(s) = &mut self.scene {
-            if let Ok(p) = self.window.outer_position() {
-                if self.window.is_minimized() != Some(true) {
-                    s.preset.win_x = p.x;
-                    s.preset.win_y = p.y;
+    fn request_quit(&mut self, el: &ActiveEventLoop) {
+        self.exit_glasses();
+        self.pending = Some(PendingChange::Quit);
+        self.resolve_change(el, false);
+    }
+    // Keep the current scene until its changes are safe or explicitly discarded.
+    fn resolve_change(&mut self, el: &ActiveEventLoop, discard: bool) {
+        if self.pending.is_none() {
+            return;
+        }
+        if !discard {
+            let quitting = matches!(self.pending, Some(PendingChange::Quit));
+            if quitting {
+                self.glasses.flush(true);
+            }
+            self.save_if_changed();
+            if !self.save_error.is_empty() || (quitting && self.glasses.unsaved()) {
+                self.open(el);
+                if self.console.is_some() {
+                    return;
+                }
+                if !matches!(self.pending, Some(PendingChange::Quit)) {
+                    return;
                 }
             }
-            s.preset.win_w = self.config.width;
-            s.preset.win_h = self.config.height;
+        }
+        self.save_error.clear();
+        self.notice.clear();
+        match self.pending.take() {
+            Some(PendingChange::Quit) => {
+                self.quitting = true;
+                el.exit();
+            }
+            Some(PendingChange::Switch(next)) => self.activate_scene(*next),
+            None => {}
+        }
+    }
+    fn activate_scene(&mut self, mut s: Scene) {
+        let saved = s.restore();
+        self.saved_preset = json!(saved.as_ref().unwrap_or(&s.preset));
+        let file = library::profile(&s.entry.id);
+        self.saved_at = saved
+            .and_then(|_| std::fs::metadata(&file).ok()?.modified().ok())
+            .map_or(0, timestamp);
+        if self.saved_at == 0 && file.exists() {
+            self.notice = "无法读取上次的角色设置，已使用默认值。".into();
+        }
+        if let Some(bg) = self.bg.take() {
+            s.preset.bg_mode = bg;
+            s.apply();
+        }
+        if let Err(e) = std::fs::write(library::active(), &s.entry.id) {
+            log_line(&e.to_string());
+        }
+        self.catalog.retain(|x| x.id != s.entry.id);
+        self.catalog.push(s.entry.clone());
+        self.catalog.sort_by(|a, b| a.name.cmp(&b.name));
+        self.input.body.mode = s.preset.body_source;
+        self.gaze = (0., 0.);
+        log_line(&format!("Loaded {}", s.entry.id));
+        self.scene = Some(s);
+        self.place_stage();
+        self.show(true);
+        self.sync_catalog();
+        if let Some(sw) = &self.console {
+            if sw.window.is_visible() == Some(true) && sw.window.is_minimized() != Some(true) {
+                window_win32::activate(&sw.window);
+            }
+        }
+    }
+    fn save_if_changed(&mut self) {
+        // Avoid replacing an unreadable profile with defaults on close. Keep
+        // the actual last save time when the user only looked at a character.
+        if !self.save_error.is_empty()
+            || self
+                .snapshot()
+                .is_some_and(|p| json!(p) != self.saved_preset)
+        {
+            self.save();
+        }
+    }
+    fn save(&mut self) {
+        if let Some(preset) = self.snapshot() {
+            let s = self.scene.as_mut().unwrap();
+            s.preset = preset;
+            self.save_revision += 1;
             if let Err(e) = s.save() {
-                self.notice = format!("保存失败 · {e}");
-                log_line(&self.notice);
+                log_line(&format!("Saving preset for {} failed: {e:#}", s.entry.id));
+                self.save_error = match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                    Some(std::io::ErrorKind::PermissionDenied) => {
+                        "无法保存角色设置。请确认设置文件夹允许保存文件，再重试。"
+                    }
+                    Some(std::io::ErrorKind::StorageFull) => "磁盘已满，请腾出一些空间再重试。",
+                    _ => "角色设置未保存。请检查磁盘剩余空间，再重试。",
+                }
+                .into();
+            } else {
+                self.save_error.clear();
+                self.saved_preset = json!(&s.preset);
+                self.saved_at = timestamp(std::time::SystemTime::now());
             }
         }
     }
@@ -547,10 +878,17 @@ impl Runtime {
     fn sync(&mut self) {
         self.last_sync = Instant::now();
         let mut data = json!({"loading":self.loading,"notice":self.notice,"visible":self.visible,
-        "fps":if self.visible{self.clock.fps.round()}else{0.},"tracker_status":self.input.status(),"errors":self.input.errors});
+        "previewOpen":self.preview.is_some(),
+        "fps":if self.visible{self.clock.fps.round()}else{0.},"device_face":self.input.device_face(),"connection_issue":!self.input.errors.is_empty()});
         if let Some(s) = &self.scene {
             if let Some(t) = &self.tray {
-                t.update(self.visible, s.preset.always_on_top, s.preset.presentation);
+                t.update(
+                    self.visible,
+                    s.preset.pinned(),
+                    s.preset.locked(),
+                    s.preset.pet_mode,
+                    self.glasses.output.is_some(),
+                );
             }
             let Some(sw) = self
                 .console
@@ -559,16 +897,43 @@ impl Runtime {
             else {
                 return;
             };
+            data["glasses"] = self.glasses.status(&self.window, &self.input.body);
+            if let Some(output) = &self.glasses.output {
+                data["fps"] = json!(output.clock.fps.round());
+            }
             let m = &s.avatar.manifest;
-            let mut p = json!(&s.preset);
+            // The native resize can finish before winit reports Resized.
+            // Publish the new mode and its window dimensions together.
+            let snapshot = self.snapshot();
+            let [width, height] = snapshot.as_ref().unwrap_or(&s.preset).window_size();
+            let mut p = json!(snapshot);
+            data["preset_dirty"] = json!(p != self.saved_preset);
+            p["win_w"] = json!(width);
+            p["win_h"] = json!(height);
+            data["saved_at"] = json!(self.saved_at);
+            data["save_error"] = json!(self.save_error);
+            data["save_revision"] = json!(self.save_revision);
+            data["pending_change"] = match &self.pending {
+                Some(PendingChange::Quit) => json!("quit"),
+                Some(PendingChange::Switch(_)) => json!("switch"),
+                None => Value::Null,
+            };
             p["bg_mode"] = json!(s.preset.bg_mode.as_str());
-            p["win_w"] = json!(self.config.width);
-            p["win_h"] = json!(self.config.height);
             p["ortho_height"] = json!(s.preset.to_camera().view_height());
+            self.input.body.mode = s.preset.body_source;
+            data["body_input"] = self.input.body.status();
             data["render_size"] = json!(s.renderer.size());
             data["preset"] = p;
-            data["avatar"] = json!({"name":m.name,"id":m.id,"toggles":m.toggles,"expressions":m.expressions,
-            "cameras":m.camera_presets,"stats":s.physics.stats(),"meshes":s.avatar.model.primitives.len()});
+            data["active_action"] = json!(s.rig.actions.active());
+            let item = |id: &str, label: &str| json!({"id":id,"label":label});
+            data["avatar"] = json!({
+                "name":m.name, "id":m.id,
+                "capabilities":s.capabilities, "pet":m.pet, "views":m.views,
+                "actions":s.rig.actions.clips.iter().map(|a|item(&a.id,&a.label)).collect::<Vec<_>>(),
+                "expressions":m.expressions.iter().map(|e|item(&e.id,&e.label)).collect::<Vec<_>>(),
+                "toggles":m.toggles.iter().map(|t|item(&t.id,&t.label)).collect::<Vec<_>>(),
+                "cameras":m.camera_presets
+            });
             sw.sync_json(&data.to_string());
         } else if let Some(w) = &self.console {
             w.sync_json(&data.to_string());
@@ -577,16 +942,59 @@ impl Runtime {
     fn command(&mut self, el: &ActiveEventLoop, v: Value) {
         let ty = v["type"].as_str().unwrap_or_default();
         match ty {
+            "enterGlasses" => self.enter_glasses(el, v["screen"].as_str().unwrap_or_default()),
+            "exitGlasses" => self.exit_glasses(),
+            "calibrateGlasses" => self.glasses.configure(&v, &self.input.body),
+            "set" | "visibility" | "import" | "switch" | "camera" | "center" | "nudge"
+            | "resize" | "action" | "expression" | "toggle" | "resolution" | "fps_limit"
+            | "reset_physics" | "reset_lighting"
+                if self.glasses.output.is_some() => {}
+            "openTracking" => {
+                self.open(el);
+                if let Some(console) = &self.console {
+                    let _ = console
+                        .webview
+                        .evaluate_script("window.dispatchEvent(new Event('show-tracking'))");
+                }
+            }
+            "openPreview" => {
+                SettingsWindow::open_or_focus(&mut self.preview, el, self.proxy.clone(), true);
+                if let Some(console) = &self.console {
+                    console.sync_json(&json!({"previewOpen": self.preview.is_some()}).to_string());
+                }
+                if self.preview.is_none() {
+                    self.notice = "无法打开面捕预览窗口".into();
+                }
+            }
+            "cameraState" => {
+                if let Some(t) = &self.tray {
+                    t.camera_state(v["active"].as_bool().unwrap_or(false));
+                }
+                if v["error"].as_bool() == Some(true) {
+                    self.open(el);
+                }
+            }
+            "cameraStop" => self.input.stop_camera(),
             "ready" => {
+                self.input.stop_camera();
+                self.console_ready = true;
+                if let Some(t) = &self.tray {
+                    t.camera_state(false);
+                }
+                if std::mem::take(&mut self.pending_camera_toggle) {
+                    if let Some(w) = &self.console {
+                        w.toggle_camera();
+                    }
+                }
                 log_line("Console ready");
                 self.sync_catalog();
             }
-            "quit" => el.exit(),
+            "quit" => self.request_quit(el),
+            "discardChange" => self.resolve_change(el, true),
+            "cancelChange" => self.pending = None,
+            "save" if self.pending.is_some() => self.resolve_change(el, false),
             "dismiss" => self.notice.clear(),
-            "save" => {
-                self.notice = "已保存当前模型预设".into();
-                self.save();
-            }
+            "save" => self.save(),
             "visibility" => {
                 if self.scene.is_some() {
                     self.show(!self.visible);
@@ -615,7 +1023,17 @@ impl Runtime {
                     self.load(e.path.clone(), false);
                 }
             }
-            "calibrate" => self.input.calibrate(),
+            "calibrate" => {
+                let ok = self.input.calibrate();
+                if let Some(w) = &self.console {
+                    w.sync_json(&json!({"centerReply":{"ok":ok}}).to_string());
+                }
+            }
+            "set" if v["key"] == "pet_mode" => {
+                if let Some(enabled) = v["value"].as_bool() {
+                    self.set_pet(enabled)
+                }
+            }
             "set" if v["key"] == "presentation" => {
                 if let Some(locked) = v["value"].as_bool() {
                     self.set_locked(locked);
@@ -623,7 +1041,7 @@ impl Runtime {
             }
             _ => {
                 if let Some(s) = &mut self.scene {
-                    let old = (s.preset.always_on_top, s.preset.bg_mode);
+                    let old = (s.preset.pinned(), s.preset.background());
                     ipc_handler::handle(s, &self.window, &v);
                     if ty == "resolution" {
                         s.resize(self.config.width, self.config.height);
@@ -631,13 +1049,15 @@ impl Runtime {
                     if ty == "fps_limit" {
                         self.clock = FrameClock::new(Instant::now());
                     }
-                    if old.0 != s.preset.always_on_top {
-                        window_win32::pin_stage(&self.window, s.preset.always_on_top);
+                    if old.0 != s.preset.pinned() {
+                        window_win32::pin_stage(&self.window, s.preset.pinned());
                     }
-                    if (old.1 == BgMode::Transparent) != (s.preset.bg_mode == BgMode::Transparent) {
+                    if (old.1 == BgMode::Transparent)
+                        != (s.preset.background() == BgMode::Transparent)
+                    {
                         window_win32::enable_dwm_transparency(
                             &self.window,
-                            s.preset.bg_mode == BgMode::Transparent,
+                            s.preset.background() == BgMode::Transparent,
                         );
                     }
                 }
@@ -657,7 +1077,10 @@ impl Runtime {
         };
         self.click_start = None;
         self.last_click = None;
-        if let DragTarget::Handle(anchor) = d.target {
+        if let DragTarget::Pet((x, y)) = d.target {
+            self.window
+                .set_outer_position(PhysicalPosition::new(point.0 - x, point.1 - y));
+        } else if let DragTarget::Handle(anchor) = d.target {
             let bar = Toolbar::new(self.config.width, self.window.scale_factor());
             self.window.set_outer_position(bar.origin(point, anchor));
         } else {
@@ -671,12 +1094,18 @@ impl Runtime {
         let Some(s) = &mut self.scene else {
             return;
         };
-        let locked = s.preset.presentation;
+        let locked = s.preset.locked();
+        let pet = s.preset.pet_mode;
         match e {
             WindowEvent::KeyboardInput { event: k, .. } if k.state.is_pressed() => {
                 if let PhysicalKey::Code(code) = k.physical_key {
                     match code {
                         KeyCode::F1 => self.open(el),
+                        KeyCode::Escape if pet && !k.repeat => {
+                            self.set_pet(false);
+                            self.sync();
+                        }
+                        _ if pet => {}
                         KeyCode::Space if !k.repeat => {
                             self.set_locked(!locked);
                             self.sync();
@@ -696,7 +1125,7 @@ impl Runtime {
                             };
                             window_win32::enable_dwm_transparency(
                                 &self.window,
-                                s.preset.bg_mode == BgMode::Transparent,
+                                s.preset.background() == BgMode::Transparent,
                             );
                             s.apply();
                         }
@@ -717,6 +1146,12 @@ impl Runtime {
                             (self.click_start.take(), window_win32::cursor_screen_pos())
                         {
                             if start.0.abs_diff(pos.0) < 3 && start.1.abs_diff(pos.1) < 3 {
+                                if pet {
+                                    if let Some(scene) = &mut self.scene {
+                                        scene.tap();
+                                    }
+                                    return;
+                                }
                                 if self.last_click.take().is_some_and(|(t, p)| {
                                     t.elapsed().as_millis() < 420
                                         && p.0.abs_diff(pos.0) < 5
@@ -743,6 +1178,11 @@ impl Runtime {
                         return;
                     };
                     let pos = (start.0 - origin.x, start.1 - origin.y);
+                    if pet {
+                        self.click_start = Some(start);
+                        self.drag = Some(Drag::begin(button, DragTarget::Pet(pos), start));
+                        return;
+                    }
                     if let Some(i) = bar.hit(pos) {
                         self.click_start = None;
                         self.last_click = None;
@@ -766,11 +1206,14 @@ impl Runtime {
                     }
                     self.click_start = Some(start);
                 }
+                if pet {
+                    return;
+                }
                 if let Some(target) = DragTarget::stage(button) {
                     self.drag = Some(Drag::begin(button, target, start));
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } if !locked => {
+            WindowEvent::MouseWheel { delta, .. } if !locked && !pet => {
                 let n = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.02,
@@ -797,7 +1240,7 @@ impl Runtime {
         }
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.00001, 0.1);
         self.last_frame = now;
-        let cam = s.preset.to_camera();
+        let cam = s.output_camera();
         if s.rig.cursor_follow && self.drag.is_none() {
             if let (Some((mx, my)), Ok(wp)) = (
                 window_win32::cursor_screen_pos(),
@@ -806,12 +1249,11 @@ impl Runtime {
                 let (w, h) = s.renderer.output_size;
                 let (_, vp, _) = cam.view_proj(w as f32 / h.max(1) as f32);
                 let head_w = s
-                    .avatar
-                    .manifest
                     .rig
-                    .head_bone
-                    .as_deref()
-                    .and_then(|n| s.avatar.model.skeleton.find(n))
+                    .body
+                    .indices
+                    .get(&stage_core::body::Joint::Head)
+                    .copied()
                     .map(|i| s.avatar.model.skeleton.world_pos(i))
                     .unwrap_or(cam.target);
                 let clip = vp * head_w.extend(1.0);
@@ -840,16 +1282,17 @@ impl Runtime {
         );
         let hover = if dragging {
             Some(0)
-        } else if s.preset.presentation || self.drag.is_some() {
+        } else if s.preset.presentation || s.preset.pet_mode || self.drag.is_some() {
             None
         } else {
             cursor.and_then(|p| bar.hit(p))
         };
-        s.renderer.toolbar = if !s.preset.presentation && (dragging || cursor.is_some()) {
-            [bar.scale, bar.mid, hover.map_or(-1., |i| i as f32), 0.]
-        } else {
-            [0.; 4]
-        };
+        s.renderer.toolbar =
+            if !s.preset.pet_mode && !s.preset.presentation && (dragging || cursor.is_some()) {
+                [bar.scale, bar.mid, hover.map_or(-1., |i| i as f32), 0.]
+            } else {
+                [0.; 4]
+            };
         if self.over_handle != (hover == Some(0)) {
             self.over_handle = hover == Some(0);
             use winit::window::CursorIcon;
@@ -859,30 +1302,40 @@ impl Runtime {
                 CursorIcon::Default
             });
         }
-        // Only edit mode uses per-pixel hit testing. Locked stages stay transparent
-        // to mouse input over every pixel, including the toolbar and opaque backgrounds.
-        if !s.preset.presentation
+        // Only a recent result at the current pointer may change hit testing.
+        // The copy is encoded with the scene, never waited on by the UI thread.
+        let probe = !s.preset.locked()
             && self.drag.is_none()
-            && self.last_probe.elapsed() > Duration::from_millis(45)
-        {
-            self.last_probe = now;
-            let want = hover.is_none()
-                && s.preset.bg_mode == BgMode::Transparent
-                && s.preset.smart_click_through
-                && window_win32::cursor_client_pos(&self.window)
-                    .is_some_and(|(x, y)| !s.renderer.sample_hit_alpha(x, y));
-            if self.through != want {
-                self.through = want;
-                window_win32::set_click_through(&self.window, want);
+            && hover.is_none()
+            && s.preset.background() == BgMode::Transparent
+            && (s.preset.pet_mode || s.preset.smart_click_through);
+        let mut want = s.preset.locked();
+        if let (true, Some(point)) = (probe, cursor) {
+            want = s
+                .renderer
+                .hit_result(cursor)
+                .map_or(self.through, |hit| !hit);
+            if self.last_probe.elapsed() >= Duration::from_millis(32) {
+                self.last_probe = now;
+                s.renderer.request_hit(point);
             }
+        } else {
+            s.renderer.reset_hit();
         }
+        if self.through != want {
+            self.through = want;
+            window_win32::set_click_through(&self.window, want);
+        }
+        self.input.body.mode = s.preset.body_source;
         let face = self.input.sample(dt, s.preset.tracking_smoothing);
+        s.idle_pet(dt, face.is_some() || self.drag.is_some());
         s.rig.update_pose(
             &mut s.avatar.model,
             &mut s.physics,
             dt,
             face.as_ref(),
             &s.avatar.manifest.expressions,
+            &cam.tracking_view(s.renderer.output_size),
         );
         s.renderer.upload_dirty_morphs(&mut s.avatar.model);
         let frame = match self.surface.get_current_texture() {
@@ -911,7 +1364,7 @@ impl Runtime {
             &cam,
             &s.lighting,
         );
-        s.renderer.queue.submit(Some(encoder.finish()));
+        s.renderer.submit(encoder);
         frame.present();
         if self.clock.presented(Instant::now()) && self.trace {
             log_line(&format!(

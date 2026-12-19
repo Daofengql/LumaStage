@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "colliders": [
+    {
+      "id": "helmet",
+      "shape": "sphere",
+      "bone": "axis.04",
+      "offset": [
+        0,
+        0.23,
+        0
+      ],
+      "radius": 0.315
+    }
+  ],
+  "phys_bones": [
+    {
+      "label": "信号灯天线",
+      "root_bone": "axis.17",
+      "pull": 0.53,
+      "spring": 0.62,
+      "gravity": 0.015,
+      "immobile": 0.2,
+      "stiffness": 0.35,
+      "max_angle_deg": 28,
+      "radius_curve": [
+        0.043,
+        0.043,
+        0.043
+      ],
+      "colliders": [
+        "helmet"
+      ]
+    }
+  ],
+  "constraints": []
+}

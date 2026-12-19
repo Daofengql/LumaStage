@@ -27,6 +27,16 @@ pub struct Skeleton {
 }
 
 impl Skeleton {
+    pub fn is_ancestor(&self, ancestor: usize, mut id: usize) -> bool {
+        while let Some(parent) = self.bones[id].parent {
+            if parent == ancestor {
+                return true;
+            }
+            id = parent;
+        }
+        false
+    }
+
     pub fn find(&self, name: &str) -> Option<usize> {
         self.name_to_bone.get(name).copied()
     }

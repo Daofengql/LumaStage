@@ -10,7 +10,14 @@ pub struct GpuMaterial {
     pub double_sided: bool,
 }
 
+enum FirstPersonGeometry {
+    Same,
+    Hidden,
+    Filtered(wgpu::Buffer, u32),
+}
+
 pub struct GpuPrimitive {
+    first_person: FirstPersonGeometry,
     pub mesh_name: String,
     pub vb: wgpu::Buffer,
     pub ib: wgpu::Buffer,
@@ -18,6 +25,38 @@ pub struct GpuPrimitive {
     pub mat_idx: usize,
     pub double_sided: bool,
     pub has_morph: bool,
+}
+
+impl GpuPrimitive {
+    pub(crate) fn set_eye_indices(
+        &mut self,
+        device: &wgpu::Device,
+        indices: stage_core::first_person::EyeIndices,
+    ) {
+        use stage_core::first_person::EyeIndices;
+        self.first_person = match indices {
+            EyeIndices::All => FirstPersonGeometry::Same,
+            EyeIndices::Hidden => FirstPersonGeometry::Hidden,
+            EyeIndices::Subset(data) => FirstPersonGeometry::Filtered(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("body_only"),
+                    contents: bytemuck::cast_slice(&data),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+                data.len() as u32,
+            ),
+        };
+    }
+    pub(crate) fn draw_indices(&self, first_person: bool) -> Option<(&wgpu::Buffer, u32)> {
+        if first_person {
+            match &self.first_person {
+                FirstPersonGeometry::Same => {}
+                FirstPersonGeometry::Hidden => return None,
+                FirstPersonGeometry::Filtered(buf, len) => return Some((buf, *len)),
+            }
+        }
+        Some((&self.ib, self.index_count))
+    }
 }
 
 pub fn build_materials_and_primitives(
@@ -129,7 +168,27 @@ pub fn build_materials_and_primitives(
                 prim.base_color,
             )
         };
-        let nm = if s.bump_scale > 0.001 {
+        // Omit texture reads when the whole map is a known constant.
+        // Keep the old UNORM fallback values for identical stage colours.
+        let normal =
+            s.bump_scale > 0.001 && model.textures.contains_key(&format!("{}_n.png", s.prefix));
+        let has_orm = s.direct_roughness.is_none()
+            && model
+                .textures
+                .contains_key(&format!("{}_orm.png", s.prefix));
+        let back_normal = s.bump_scale > 0.001
+            && s.backface_prefix
+                .as_ref()
+                .is_some_and(|bp| model.textures.contains_key(&format!("{bp}_n.png")));
+        let back_orm = s.direct_roughness.is_none()
+            && s.backface_prefix
+                .as_ref()
+                .is_some_and(|bp| model.textures.contains_key(&format!("{bp}_orm.png")));
+        let maps = normal as u8
+            | ((has_orm as u8) << 1)
+            | ((back_normal as u8) << 2)
+            | ((back_orm as u8) << 3);
+        let nm = if normal {
             get_tex(
                 &format!("{}_n.png", s.prefix),
                 false,
@@ -140,7 +199,7 @@ pub fn build_materials_and_primitives(
         } else {
             flat_n.clone()
         };
-        let orm = if s.direct_roughness.is_some() {
+        let orm = if !has_orm {
             def_orm.clone()
         } else {
             get_tex(
@@ -151,8 +210,7 @@ pub fn build_materials_and_primitives(
                 [255, 160, 0, 255],
             )
         };
-        let has_em =
-            s.em_strength > 0.001 && model.textures.contains_key(&format!("{}_em.png", s.prefix));
+        let has_em = s.has_emission(model);
         let em = if has_em {
             get_tex(
                 &format!("{}_em.png", s.prefix),
@@ -173,20 +231,28 @@ pub fn build_materials_and_primitives(
                     false,
                     [30, 30, 30, 255],
                 ),
-                get_tex(
-                    &format!("{bp}_n.png"),
-                    false,
-                    true,
-                    true,
-                    [128, 128, 255, 255],
-                ),
-                get_tex(
-                    &format!("{bp}_orm.png"),
-                    false,
-                    true,
-                    false,
-                    [255, 180, 0, 255],
-                ),
+                if back_normal {
+                    get_tex(
+                        &format!("{bp}_n.png"),
+                        false,
+                        true,
+                        true,
+                        [128, 128, 255, 255],
+                    )
+                } else {
+                    flat_n.clone()
+                },
+                if back_orm {
+                    get_tex(
+                        &format!("{bp}_orm.png"),
+                        false,
+                        true,
+                        false,
+                        [255, 180, 0, 255],
+                    )
+                } else {
+                    def_orm.clone()
+                },
             )
         } else {
             (white.clone(), flat_n.clone(), def_orm.clone())
@@ -219,7 +285,7 @@ pub fn build_materials_and_primitives(
                 if has_em { 1.0 } else { 0.0 },
                 if s.double_sided { 1.0 } else { 0.0 },
                 1.0,
-                0.0,
+                f32::from(maps),
             ],
         };
         let mu_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -312,6 +378,7 @@ pub fn build_materials_and_primitives(
             });
             let mat_idx = mat_map[&prim.mat_name];
             GpuPrimitive {
+                first_person: FirstPersonGeometry::Same,
                 mesh_name: prim.mesh_name.clone(),
                 vb,
                 ib,

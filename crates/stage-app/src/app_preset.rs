@@ -7,6 +7,9 @@ use std::path::Path;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreset {
+    pub pet_mode: bool,
+    pub pet_position: Option<[i32; 2]>,
+    pub pet_size: [u32; 2],
     pub bg_mode: BgMode,
     pub always_on_top: bool,
     pub smart_click_through: bool,
@@ -31,6 +34,7 @@ pub struct AppPreset {
     pub bloom_threshold: f32,
     pub exposure: f32,
     pub wind_strength: f32,
+    pub body_source: crate::body_input::BodySource,
     pub tracking_smoothing: f32,
     pub cam_target: [f32; 3],
     pub cam_yaw: f32,
@@ -48,6 +52,9 @@ impl Default for AppPreset {
         let l = LightSettings::default();
         let c = CameraState::default();
         Self {
+            pet_mode: false,
+            pet_position: None,
+            pet_size: [300, 400],
             bg_mode: l.bg_mode,
             always_on_top: true,
             smart_click_through: false,
@@ -72,6 +79,7 @@ impl Default for AppPreset {
             bloom_threshold: l.bloom_threshold,
             exposure: l.exposure,
             wind_strength: 0.0,
+            body_source: Default::default(),
             tracking_smoothing: 1.0,
             cam_target: c.target.to_array(),
             cam_yaw: c.yaw,
@@ -87,11 +95,51 @@ impl Default for AppPreset {
 }
 
 impl AppPreset {
+    pub fn locked(&self) -> bool {
+        self.presentation && !self.pet_mode
+    }
+    pub fn pinned(&self) -> bool {
+        self.always_on_top || self.pet_mode
+    }
+    pub fn background(&self) -> BgMode {
+        if self.pet_mode {
+            BgMode::Transparent
+        } else {
+            self.bg_mode
+        }
+    }
+    pub fn window_size(&self) -> [u32; 2] {
+        if self.pet_mode {
+            self.pet_size.map(|n| n.clamp(160, 1536))
+        } else {
+            [self.win_w, self.win_h].map(|n| n.clamp(320, 3840))
+        }
+    }
+    pub fn position(&self) -> Option<[i32; 2]> {
+        if self.pet_mode {
+            self.pet_position
+        } else {
+            Some([self.win_x, self.win_y])
+        }
+    }
+    pub fn capture_window(&mut self, pos: Option<[i32; 2]>, size: [u32; 2]) {
+        if self.pet_mode {
+            self.pet_position = pos.or(self.pet_position);
+            self.pet_size = size;
+        } else {
+            if let Some([x, y]) = pos {
+                self.win_x = x;
+                self.win_y = y;
+            }
+            [self.win_w, self.win_h] = size;
+        }
+    }
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::load(path).unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -114,7 +162,7 @@ impl AppPreset {
             exposure: self.exposure,
             bloom_strength: self.bloom_strength,
             bloom_threshold: self.bloom_threshold,
-            bg_mode: self.bg_mode,
+            bg_mode: self.background(),
             hidden_meshes: std::collections::HashSet::new(),
         }
     }
@@ -142,6 +190,28 @@ impl AppPreset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pet_does_not_overwrite_stage() {
+        let mut p = AppPreset {
+            presentation: true,
+            bg_mode: BgMode::GreenScreen,
+            always_on_top: false,
+            ..Default::default()
+        };
+        p.capture_window(Some([-340, 80]), [1280, 720]);
+        p.pet_mode = true;
+        assert!(!p.locked() && p.pinned());
+        assert_eq!(p.background(), BgMode::Transparent);
+        p.capture_window(Some([82, 116]), [240, 320]);
+        let mut p: AppPreset = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        assert_eq!(p.window_size(), [240, 320]);
+        assert_eq!(p.position(), Some([82, 116]));
+        p.pet_mode = false;
+        assert!(p.locked() && !p.pinned());
+        assert_eq!(p.background(), BgMode::GreenScreen);
+        assert_eq!(p.position(), Some([-340, 80]));
+        assert_eq!(p.window_size(), [1280, 720]);
+    }
     #[test]
     fn old_profiles_and_camera_roundtrip() {
         let mut p: AppPreset =

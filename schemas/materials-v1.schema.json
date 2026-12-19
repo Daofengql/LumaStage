@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LumaStage GLB material overrides 1",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["name"],
+    "properties": {
+      "name": {"type": "string", "pattern": "\\S", "maxLength": 160},
+      "prefix": {"type": "string"},
+      "matcap": {
+        "anyOf": [
+          {
+            "type": "string",
+            "maxLength": 240,
+            "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))(?:[^/\\\\:\\u0000]+/)*[^/\\\\:\\u0000]+\\.png$"
+          },
+          {"type": "null"}
+        ]
+      },
+      "backface_prefix": {
+        "anyOf": [
+          {
+            "type": "string",
+            "maxLength": 240,
+            "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))(?:[^/\\\\:\\u0000]+/)*[^/\\\\:\\u0000]+$"
+          },
+          {"type": "null"}
+        ]
+      },
+      "em_strength": {"type": "number", "minimum": 0, "maximum": 100},
+      "bump_scale": {"type": "number", "minimum": 0, "maximum": 100},
+      "refl_str": {"type": "number", "minimum": 0, "maximum": 100},
+      "spec_str": {"type": "number", "minimum": 0, "maximum": 100},
+      "coat_str": {"type": "number", "minimum": 0, "maximum": 100},
+      "coat_smooth": {"type": "number", "minimum": 0, "maximum": 100},
+      "matcap_add": {"type": "number", "minimum": 0, "maximum": 100},
+      "double_sided": {"type": "boolean"},
+      "is_fur": {"type": "boolean"},
+      "is_palette": {"type": "boolean"},
+      "direct_roughness": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]}
+    }
+  },
+  "minItems": 0,
+  "maxItems": 4096
+}

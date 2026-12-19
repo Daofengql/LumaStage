@@ -10,14 +10,14 @@ struct FrameUniforms {
     fill_dir_int: vec4<f32>,     // xyz = direction TOWARD light, w = intensity
     fill_color: vec4<f32>,
     rim_dir_int: vec4<f32>,      // xyz = direction TOWARD light, w = intensity
-    ibl_em_shadow: vec4<f32>,    // x = ibl_intensity, y = emission_mult, z = shadow_bias, w = studio_ground_flag
+    ibl_em_shadow: vec4<f32>,    // x = ibl_intensity, y = emission_mult, z = shadow_bias, w = first person
 };
 
 struct MatUniforms {
     params0: vec4<f32>, // x=em_strength, y=bump_scale, z=refl_str, w=spec_str
     params1: vec4<f32>, // x=coat_str, y=coat_smooth, z=matcap_add, w=ao_strength
     params2: vec4<f32>, // x=is_fur, y=has_backface, z=has_matcap, w=direct_roughness (-1 = use orm)
-    params3: vec4<f32>, // x=has_em, y=double_sided, z=shadow_recv, w=0
+    params3: vec4<f32>, // x=has_em, y=double_sided, z=shadow_recv, w=normal and ORM maps (front then back)
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -75,6 +75,15 @@ fn vs_main(in: VsIn) -> VsOut {
         let m3 = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
         wp = m * vec4<f32>(in.pos, 1.0);
         wn = normalize(m3 * in.normal);
+        if (frame.ibl_em_shadow.w > 0.5) {
+            // Segment fitting stretches length and thickness independently.
+            // The cofactor maps normals without a matrix inverse per vertex.
+            let cofactor = mat3x3<f32>(cross(m3[1],m3[2]),cross(m3[2],m3[0]),cross(m3[0],m3[1]));
+            let normal = cofactor * in.normal;
+            if (dot(normal, normal) > 1e-16) {
+                wn = normalize(normal) * select(1.,-1.,dot(m3[0],cofactor[0]) < 0.);
+            }
+        }
         wt = normalize(m3 * in.tangent.xyz);
     } else {
         wp = vec4<f32>(in.pos, 1.0);
@@ -140,7 +149,7 @@ fn eval_brdf_light(
 }
 
 fn sample_shadow(shadow_pos: vec4<f32>, ndotl: f32) -> f32 {
-    if (mat.params3.z < 0.5) { return 1.0; }
+    if (mat.params3.z < 0.5 || ndotl <= 0. || frame.key_dir_int.w <= 0.) { return 1.0; }
     let proj = shadow_pos.xyz / max(shadow_pos.w, 1e-5);
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
@@ -166,16 +175,17 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let use_bf = (!is_front) && (mat.params2.y > 0.5);
 
     var bc_sample: vec4<f32>;
-    var n_sample: vec3<f32>;
-    var orm_sample: vec3<f32>;
+    var n_sample = vec3<f32>(128.0 / 255.0, 128.0 / 255.0, 1.);
+    var orm_sample = vec3<f32>(1., select(160.,180.,use_bf) / 255., 0.);
+    let maps = u32(mat.params3.w);
     if (use_bf) {
         bc_sample = textureSample(tex_bf_bc, mat_sampler, in.uv);
-        n_sample = textureSample(tex_bf_n, mat_sampler, in.uv).xyz;
-        orm_sample = textureSample(tex_bf_orm, mat_sampler, in.uv).xyz;
+        if ((maps & 4u) != 0u) { n_sample = textureSample(tex_bf_n, mat_sampler, in.uv).xyz; }
+        if ((maps & 8u) != 0u) { orm_sample = textureSample(tex_bf_orm, mat_sampler, in.uv).xyz; }
     } else {
         bc_sample = textureSample(tex_bc, mat_sampler, in.uv);
-        n_sample = textureSample(tex_n, mat_sampler, in.uv).xyz;
-        orm_sample = textureSample(tex_orm, mat_sampler, in.uv).xyz;
+        if ((maps & 1u) != 0u) { n_sample = textureSample(tex_n, mat_sampler, in.uv).xyz; }
+        if ((maps & 2u) != 0u) { orm_sample = textureSample(tex_orm, mat_sampler, in.uv).xyz; }
     }
 
     let albedo = bc_sample.rgb;

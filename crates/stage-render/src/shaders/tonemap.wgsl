@@ -1,7 +1,7 @@
 struct PostParams {
     exposure: f32,
     bloom_strength: f32,
-    bg_mode: u32,       // 0=Transparent, 1=GreenScreen, 2=BlueScreen, 3=StudioDark
+    bg_mode: u32,       // 0=Transparent, 1=GreenScreen, 2=BlueScreen, 3=StudioDark, 4=Opaque black (first person)
     output_srgb_encode: u32, // 1 if target format is non-sRGB (Rgba8Unorm), 0 if sRGB swapchain
     toolbar: vec4<f32>,
 };
@@ -79,7 +79,10 @@ fn glyph(p:vec2<f32>,idx:i32)->f32{
 @fragment
 fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     let fg = textureSample(hdr_tex, post_samp, in.uv);
-    let bloom = textureSample(bloom_tex, post_samp, in.uv).rgb * params.bloom_strength;
+    var bloom = vec3<f32>(0.);
+    if params.bloom_strength > 0. {
+        bloom = textureSample(bloom_tex, post_samp, in.uv).rgb * params.bloom_strength;
+    }
 
     if params.toolbar.x>0. {
         let q=(in.pos.xy-vec2<f32>(params.toolbar.y,0.))/params.toolbar.x-vec2<f32>(0.,36.);
@@ -116,6 +119,10 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
             out_rgb = linear_to_srgb(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
         }
         return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), out_a);
+    } else if (params.bg_mode == 4u) {
+        // Optical see-through displays need unlit pixels, never desktop alpha.
+        out_rgb = fg_ldr * fg_a;
+        out_a = 1.0;
     } else if (params.bg_mode == 1u) {
         // Exact pure OBS chroma green #00FF00 (bypassed around ACES so keying is razor clean!)
         let chroma = vec3<f32>(0.0, 1.0, 0.0);

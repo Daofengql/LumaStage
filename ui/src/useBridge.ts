@@ -6,7 +6,9 @@ declare global {
     __stageSync?:(patch:Partial<AppState>)=>void
   }
 }
-export const state = reactive<AppState>({render_size:[0,0],catalog:[],loading:false,notice:'',visible:false,fps:0,tracker_status:'',errors:[]})
+// A second running instance must never receive this console's camera preview.
+export const previewChannel='lumastage-preview-'+(new URLSearchParams(location.search).get('instance')??'local')
+export const state = reactive<AppState>({render_size:[0,0],catalog:[],loading:false,notice:'',visible:false,fps:0})
 export const send = (type:string, extra:Record<string,unknown>={}) =>
   window.ipc?.postMessage(JSON.stringify({type,...extra}))
 export function set<K extends keyof Preset>(key:K,value:Preset[K]){

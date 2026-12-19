@@ -40,6 +40,11 @@ pub fn handle(s: &mut Scene, w: &Window, v: &Value) {
                 "blink_jitter" => p.blink_jitter = n.clamp(0., 45.),
                 "idle_enabled" => p.idle_enabled = b,
                 "cursor_follow" => p.cursor_follow = b,
+                "body_source" => {
+                    if let Ok(mode) = serde_json::from_value(val.clone()) {
+                        p.body_source = mode;
+                    }
+                }
                 "tracking_smoothing" => p.tracking_smoothing = n.clamp(0.25, 4.),
                 "key_intensity" => p.key_intensity = n.clamp(0., 5.),
                 "fill_intensity" => p.fill_intensity = n.clamp(0., 3.),
@@ -75,7 +80,10 @@ pub fn handle(s: &mut Scene, w: &Window, v: &Value) {
             toggles: HashMap::from([(id.into(), v["value"].as_bool().unwrap_or(false))]),
             ..Default::default()
         }),
-        "camera" => s.camera(id),
+        "action" => {
+            s.play(id);
+        }
+        "camera" if !s.preset.pet_mode => s.camera(id),
         "center" => center(w),
         "nudge" => {
             if let Ok(pos) = w.outer_position() {
@@ -87,7 +95,12 @@ pub fn handle(s: &mut Scene, w: &Window, v: &Value) {
             }
         }
         "resize" => {
-            let dim = |k: &str| v[k].as_u64().unwrap_or(720).clamp(320, 3840) as u32;
+            let (min, max) = if s.preset.pet_mode {
+                (160, 1536)
+            } else {
+                (320, 3840)
+            };
+            let dim = |k: &str| v[k].as_u64().unwrap_or(720).clamp(min, max) as u32;
             let _ = w.request_inner_size(PhysicalSize::new(dim("w"), dim("h")));
         }
         "reset_lighting" => {

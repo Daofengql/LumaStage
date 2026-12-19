@@ -1,48 +1,78 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+fn jaw_angle<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    f32::deserialize(d).map(Some)
+}
+
 /// Generic Avatar Package Manifest (`manifest.json`).
 /// Allows any glTF/GLB model to declare toggles, expressions, camera presets, and rig bindings
 /// without hardcoding OC-specific names inside the engine or UI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct AvatarManifest {
     pub schema_version: u32,
+    pub kind: ModelKind,
+    pub license: Option<String>,
+    #[serde(default)]
+    pub views: Views,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person: Option<crate::first_person::FirstPersonDef>,
+    #[serde(default)]
+    pub actions: Vec<crate::actions::Clip>,
+    #[serde(default)]
+    pub pet: Pet,
+    /// Namespaced metadata, never executable.
+    #[serde(default)]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
     pub name: String,
     pub id: String,
     pub version: String,
+    #[serde(default)]
     pub author: String,
     pub preview: Option<String>,
     pub materials: Option<String>,
     pub model: String,
+    #[serde(default = "texture_folder")]
     pub textures_dir: String,
     pub physics: Option<String>,
+    #[serde(default)]
     pub toggles: Vec<AvatarToggleDef>,
+    #[serde(default)]
     pub expressions: Vec<AvatarExpressionDef>,
+    #[serde(default)]
     pub camera_presets: Vec<CameraPresetDef>,
+    #[serde(default)]
     pub rig: RigMapping,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AvatarToggleDef {
     pub id: String,
     pub label: String,
-    pub match_meshes: Vec<String>,
+    pub meshes: Vec<String>,
     #[serde(default = "default_true")]
     pub default: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AvatarExpressionDef {
     pub id: String,
     pub label: String,
     #[serde(default)]
     pub morphs: HashMap<String, f32>,
-    #[serde(default)]
-    pub jaw_deg: f32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "jaw_angle"
+    )]
+    pub jaw_deg: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CameraPresetDef {
     pub id: String,
     pub label: String,
@@ -57,60 +87,86 @@ pub struct CameraPresetDef {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RigMapping {
-    pub spine_bone: Option<String>,
-    pub chest_bone: Option<String>,
-    pub neck_bone: Option<String>,
-    pub head_bone: Option<String>,
-    pub jaw_bone: Option<String>,
-    pub jaw_max_deg: f32,
-    pub eye_l_bone: Option<String>,
-    pub eye_r_bone: Option<String>,
-    pub tail_bone: Option<String>,
-    pub morph_blink: String,
-    pub morph_blink_l: String,
-    pub morph_blink_r: String,
-    pub morph_smile: String,
-    pub morph_brow_up: String,
-    pub morph_brow_angry: String,
-    pub morph_snarl: String,
+#[serde(deny_unknown_fields)]
+pub struct TorsoBinding {
+    pub bone: String,
+    pub weight: f32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RigMapping {
+    pub humanoid: std::collections::BTreeMap<crate::body::Joint, String>,
+    pub torso: Vec<TorsoBinding>,
+    pub face: Vec<FaceBinding>,
+    pub jaw_max_deg: f32,
+}
+impl Default for RigMapping {
+    fn default() -> Self {
+        Self {
+            humanoid: Default::default(),
+            torso: vec![],
+            face: vec![],
+            jaw_max_deg: 24.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    Blink,
+    BlinkLeft,
+    BlinkRight,
+    JawOpen,
+    Smile,
+    Snarl,
+    BrowUp,
+    BrowUpLeft,
+    BrowUpRight,
+    BrowDown,
+    BrowDownLeft,
+    BrowDownRight,
+    LookLeft,
+    LookRight,
+    LookUp,
+    LookDown,
+    TurnLeft,
+    TurnRight,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaceBinding {
+    pub channel: Channel,
+    pub morph: String,
+    #[serde(default = "one")]
+    pub gain: f32,
+}
+fn one() -> f32 {
+    1.
+}
 fn default_true() -> bool {
     true
 }
 fn default_fov() -> f32 {
-    36.0
+    36.
 }
-
-impl Default for RigMapping {
-    fn default() -> Self {
-        Self {
-            spine_bone: None,
-            chest_bone: None,
-            neck_bone: None,
-            head_bone: None,
-            jaw_bone: None,
-            jaw_max_deg: 24.0,
-            eye_l_bone: None,
-            eye_r_bone: None,
-            tail_bone: None,
-            morph_blink: String::new(),
-            morph_blink_l: String::new(),
-            morph_blink_r: String::new(),
-            morph_smile: String::new(),
-            morph_brow_up: String::new(),
-            morph_brow_angry: String::new(),
-            morph_snarl: String::new(),
-        }
-    }
+fn texture_folder() -> String {
+    "textures".into()
 }
 
 impl Default for AvatarManifest {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
+            kind: ModelKind::Glb,
+            license: None,
+            views: Views::default(),
+            first_person: None,
+            actions: vec![],
+            pet: Pet::default(),
+            extensions: Default::default(),
             name: String::new(),
             id: String::new(),
             version: "1.0.0".into(),
@@ -132,14 +188,43 @@ impl AvatarManifest {
     pub fn is_mesh_hidden(&self, mesh_name: &str, toggle_states: &HashMap<String, bool>) -> bool {
         for t in &self.toggles {
             let visible = toggle_states.get(&t.id).copied().unwrap_or(t.default);
-            if !visible
-                && t.match_meshes
-                    .iter()
-                    .any(|m| mesh_name.contains(m.as_str()))
-            {
+            if !visible && t.meshes.iter().any(|m| mesh_name == m) {
                 return true;
             }
         }
         false
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    #[default]
+    Glb,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Views {
+    pub bust: Option<String>,
+    pub full_body: Option<String>,
+    #[serde(default)]
+    pub pet: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pet {
+    pub tap_action: Option<String>,
+    pub idle_actions: Vec<String>,
+    pub interval_s: f32,
+}
+impl Default for Pet {
+    fn default() -> Self {
+        Self {
+            tap_action: None,
+            idle_actions: vec![],
+            interval_s: 24.,
+        }
     }
 }

@@ -97,7 +97,7 @@ impl CameraState {
     pub fn fit(model: &stage_core::LoadedModel, aspect: f32) -> Self {
         let extent = (model.bounds_max - model.bounds_min) * 0.5;
         let target = (model.bounds_max + model.bounds_min) * 0.5;
-        let distance = (extent.y.max(extent.x / aspect.max(0.1)) * 1.10
+        let distance = (extent.y.max(extent.x / aspect.max(0.0001)) * 1.10
             / (18f32.to_radians().tan())
             + extent.z)
             .max(0.1);
@@ -132,12 +132,12 @@ impl CameraState {
         let far = (self.distance * 10.).max(40.);
         let proj = if self.orthographic {
             let y = self.view_height() * 0.5;
-            let x = y * aspect.max(0.1);
+            let x = y * aspect.max(0.0001);
             Mat4::orthographic_rh(-x, x, -y, y, -far, far)
         } else {
             Mat4::perspective_rh(
                 self.fov_y_deg.to_radians(),
-                aspect.max(0.1),
+                aspect.max(0.0001),
                 (self.distance * 0.01).min(0.05),
                 far,
             )
@@ -145,7 +145,13 @@ impl CameraState {
         (view, proj * view, eye)
     }
 
-    /// 2D screen-plane camera pan scaled by orbit distance.
+    pub fn tracking_view(&self, size: (u32, u32)) -> stage_core::TrackingView {
+        let aspect = size.0.max(1) as f32 / size.1.max(1) as f32;
+        let (view, clip, eye) = self.view_proj(aspect);
+        stage_core::TrackingView::new(view, clip, aspect, (!self.orthographic).then_some(eye))
+    }
+
+    /// Screen-plane camera pan scaled by orbit distance.
     pub fn pan(&mut self, dx_px: f32, dy_px: f32, height: u32) {
         let forward = (self.target - self.pos()).normalize_or_zero();
         let right = forward.cross(Vec3::Y).normalize_or_zero();
@@ -156,9 +162,128 @@ impl CameraState {
     }
 }
 
+/// The diagonal field of view refers to the entire displayed rectangle.
+/// Centre trims are optical shifts in degrees, not rotations of the skeleton.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EyeLens {
+    pub diagonal_deg: f32,
+    pub right_deg: f32,
+    pub up_deg: f32,
+}
+impl Default for EyeLens {
+    fn default() -> Self {
+        Self {
+            diagonal_deg: 46.,
+            right_deg: 0.,
+            up_deg: 0.,
+        }
+    }
+}
+impl EyeLens {
+    pub fn valid(self) -> bool {
+        (20.0..=140.).contains(&self.diagonal_deg)
+            && self.right_deg.abs() <= 15.
+            && self.up_deg.abs() <= 15.
+    }
+    fn projection(self, aspect: f32) -> Mat4 {
+        let aspect = aspect.max(0.0001);
+        let tan_y = (self.diagonal_deg.to_radians() * 0.5).tan() / aspect.hypot(1.);
+        let mut proj = Mat4::perspective_rh(2. * tan_y.atan(), aspect, 0.015, 100.);
+        proj.z_axis.x = -self.right_deg.to_radians().tan() / (tan_y * aspect);
+        proj.z_axis.y = -self.up_deg.to_radians().tan() / tan_y;
+        proj
+    }
+}
+
+/// The stage can orbit around a target. A head-mounted view instead follows
+/// a full 3D basis, including roll and pitches straight down or up.
+#[derive(Clone, Copy)]
+pub enum Viewpoint<'a> {
+    Stage(&'a CameraState),
+    FirstPerson {
+        eyes: stage_core::first_person::EyePose,
+        lens: EyeLens,
+    },
+}
+impl<'a> From<&'a CameraState> for Viewpoint<'a> {
+    fn from(cam: &'a CameraState) -> Self {
+        Self::Stage(cam)
+    }
+}
+
+impl Viewpoint<'_> {
+    pub fn matrices(self, aspect: f32) -> (Mat4, Mat4, [f32; 4]) {
+        match self {
+            Self::Stage(cam) => {
+                let (v, vp, pos) = cam.view_proj(aspect);
+                let eye = if cam.orthographic {
+                    (pos - cam.target).normalize().extend(0.)
+                } else {
+                    pos.extend(1.)
+                };
+                (v, vp, eye.to_array())
+            }
+            Self::FirstPerson { eyes, lens } => {
+                let v = Mat4::look_to_rh(eyes.position, eyes.forward, eyes.up);
+                let proj = lens.projection(aspect);
+                (v, proj * v, eyes.position.extend(1.).to_array())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_diagonal_and_principal_point_are_preserved() {
+        for aspect in [0.75f32, 1., 16. / 9., 2.21] {
+            let lens = EyeLens::default();
+            let vp = lens.projection(aspect);
+            let corner = vp
+                .inverse()
+                .project_point3(Vec3::new(1., 1., 0.5))
+                .normalize();
+            assert!(
+                (corner.angle_between(Vec3::NEG_Z).to_degrees() * 2. - lens.diagonal_deg).abs()
+                    < 1e-3
+            );
+            let lens = EyeLens {
+                right_deg: 2.,
+                up_deg: -1.,
+                ..lens
+            };
+            let projected = lens.projection(aspect).project_point3(Vec3::NEG_Z);
+            assert!(projected.x > 0. && projected.y < 0.);
+        }
+    }
+    #[test]
+    fn eyes_are_level_at_neutral_and_track_roll_even_looking_down() {
+        use stage_core::first_person::EyePose;
+        for rot in [
+            glam::Quat::IDENTITY,
+            glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+                * glam::Quat::from_rotation_z(0.7),
+        ] {
+            let eyes = EyePose {
+                position: Vec3::new(0.1, 1.58, 0.2),
+                forward: rot * Vec3::Z,
+                up: rot * Vec3::Y,
+            };
+            let (view, clip, _) = Viewpoint::FirstPerson {
+                eyes,
+                lens: EyeLens::default(),
+            }
+            .matrices(1.6);
+            assert!(view.transform_point3(eyes.position).length() < 1e-5);
+            let center = eyes.position + eyes.forward;
+            assert!(clip.project_point3(center).truncate().length() < 1e-5);
+            assert!(clip.project_point3(center + eyes.up * 0.1).y > 0.);
+            // Avatar's anatomical right is -X when facing model +Z.
+            assert!(clip.project_point3(center - rot * Vec3::X * 0.1).x > 0.);
+        }
+    }
     #[test]
     fn pan_tracks_pointer_in_screen_space() {
         let mut cam = CameraState::default();
