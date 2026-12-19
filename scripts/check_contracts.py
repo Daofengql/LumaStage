@@ -286,6 +286,13 @@ def exercise(engine, schemas, temp, gpu):
         "bad_torso": lambda m: m["rig"]["torso"].reverse(),
         "bad_face": lambda m: m["rig"]["face"][0].update(morph="missing"),
         "bad_mesh": lambda m: m["toggles"][0].update(meshes=["missing"]),
+        "unknown_off_mesh": lambda m: m["toggles"][0].update(off_meshes=["missing"]),
+        "overlap_on_off": lambda m: m["toggles"][0].update(off_meshes=m["toggles"][0]["meshes"]),
+        "duplicate_off_mesh": lambda m: m["toggles"][0].update(off_meshes=["badge", "badge"]),
+        "bad_group": lambda m: m["toggles"][0].update(exclusive_group="BAD ID"),
+        "double_default": lambda m: m.update(toggles=[
+            dict(m["toggles"][0], id="a", exclusive_group="look", default=True),
+            dict(m["toggles"][0], id="b", exclusive_group="look", default=True)]),
         "empty_expression": lambda m: m["expressions"][0].update(morphs={}),
         "missing_jaw": lambda m: m["expressions"][0].update(jaw_deg=0),
         "null_jaw": lambda m: m["expressions"][0].update(jaw_deg=None),

@@ -194,6 +194,13 @@
           "maxItems": 256,
           "uniqueItems": true
         },
+        "off_meshes": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "\\S", "maxLength": 160},
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "exclusive_group": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
         "default": {"type": "boolean"},
         "locks_jaw": {"type": "boolean"}
       }

@@ -95,15 +95,8 @@ impl Scene {
             self.camera("");
         }
         let m = &self.avatar.manifest;
-        self.preset
-            .toggle_states
-            .retain(|k, _| m.toggles.iter().any(|t| t.id == *k));
-        for t in &m.toggles {
-            self.preset
-                .toggle_states
-                .entry(t.id.clone())
-                .or_insert(t.default);
-        }
+        self.preset.toggle_states =
+            m.resolve_toggles(&self.preset.toggle_states, &Default::default());
         if !m
             .expressions
             .iter()
@@ -200,10 +193,11 @@ impl Scene {
                 self.preset.active_expr_id = Some(id);
             }
         }
-        for (k, on) in c.toggles {
-            if let Some(v) = self.preset.toggle_states.get_mut(&k) {
-                *v = on;
-            }
+        if !c.toggles.is_empty() {
+            self.preset.toggle_states = self
+                .avatar
+                .manifest
+                .resolve_toggles(&self.preset.toggle_states, &c.toggles);
         }
         self.apply();
     }

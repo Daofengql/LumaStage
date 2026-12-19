@@ -47,11 +47,11 @@ pub fn references(m: &AvatarManifest, model: &LoadedModel, physics: &PhysicsConf
     for t in &m.toggles {
         let mut seen = HashSet::new();
         ensure!(
-            (1..=256).contains(&t.meshes.len()),
+            (1..=256).contains(&t.meshes.len()) && t.off_meshes.len() <= 256,
             "开关 {} 缺少网格或数量超限",
             t.id
         );
-        for name in &t.meshes {
+        for name in t.meshes.iter().chain(&t.off_meshes) {
             ensure!(
                 !name.trim().is_empty()
                     && seen.insert(name)

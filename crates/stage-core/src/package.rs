@@ -127,6 +127,16 @@ fn validate(m: &AvatarManifest) -> Result<()> {
             "控件 ID 为空、重复或过多"
         );
     }
+    let mut active_groups = HashSet::new();
+    for t in &m.toggles {
+        if let Some(group) = &t.exclusive_group {
+            ensure!(valid_id(group), "开关 {} 的互斥组 ID 无效", t.id);
+            ensure!(
+                !t.default || active_groups.insert(group),
+                "互斥组 {group} 有多个默认开启的开关"
+            );
+        }
+    }
     for c in &m.camera_presets {
         ensure!(
             (1.0..=150.).contains(&c.fov_y_deg)

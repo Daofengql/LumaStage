@@ -839,6 +839,8 @@ mod tests {
             id: "muzzle".into(),
             label: "Muzzle".into(),
             meshes: vec!["muzzle_mesh".into()],
+            off_meshes: vec![],
+            exclusive_group: None,
             default: true,
             locks_jaw: true,
         });
