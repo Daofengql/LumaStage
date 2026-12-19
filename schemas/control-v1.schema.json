@@ -109,17 +109,45 @@
       "type": "array", "minItems": 3, "maxItems": 3,
       "items": {"type": "number", "minimum": -100, "maximum": 100}
     },
+    "imageDirection": {
+      "description": "Direction in square pixels, +X right and +Y up. Runtime checks squared length in [0.000001,100].",
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": {"type": "number", "minimum": -10, "maximum": 10},
+      "not": {"const": [0, 0]}
+    },
+    "armTarget": {
+      "type": "object", "additionalProperties": false,
+      "required": ["anchor", "offset"],
+      "properties": {
+        "anchor": {
+          "description": "face: palm midpoint from eye midpoint, in face widths. shoulder: wrist from the same-side upper arm pivot, in arm lengths.",
+          "enum": ["face", "shoulder"]
+        },
+        "offset": {
+          "description": "Camera right, up, then clearance toward the lens along the projection ray.",
+          "type": "array", "minItems": 3, "maxItems": 3,
+          "prefixItems": [
+            {"type": "number", "minimum": -2, "maximum": 2},
+            {"type": "number", "minimum": -2, "maximum": 2},
+            {"type": "number", "minimum": 0, "maximum": 1}
+          ]
+        },
+        "pole": {"$ref": "#/$defs/imageDirection", "description": "Projected shoulder-to-elbow direction."}
+      }
+    },
     "hand": {
       "type": "object",
       "additionalProperties": false,
       "required": ["bend"],
       "properties": {
-        "direction": {
-          "description": "Wrist to middle knuckle in square pixels, +X right and +Y up. Runtime checks squared length in [0.000001,100].",
-          "type": "array", "minItems": 2, "maxItems": 2,
+        "direction": {"$ref": "#/$defs/imageDirection", "description": "Wrist to middle knuckle."},
+        "palm": {
+          "description": "Camera-space [x,y,z,w] quaternion. Local +Y toward middle knuckle, +Z out through palm. Runtime checks squared length in [0.0001,100].",
+          "type": "array", "minItems": 4, "maxItems": 4,
           "items": {"type": "number", "minimum": -10, "maximum": 10},
-          "not": {"const": [0, 0]}
+          "not": {"const": [0, 0, 0, 0]}
         },
+        "target": {"$ref": "#/$defs/armTarget"},
         "bend": {
           "description": "Radians of flexion, thumb through little finger, each from proximal to distal.",
           "type": "array", "minItems": 5, "maxItems": 5,

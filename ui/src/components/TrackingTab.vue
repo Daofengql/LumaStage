@@ -70,7 +70,7 @@ async function license() {
   <small class="indent">{{hint}}</small>
   <template v-if="bodyMode==='full'">
     <Switch label="手部追踪" :value="handTracking" @change="setHandTracking"
-      :hint="handTracking ? (handStatus || '识别手腕和手指动作，可在面捕预览中放大查看。') : '关闭后仍可追踪手臂，能减少电脑负担。'"/>
+      :hint="handTracking ? (handStatus || '识别翻掌和手指动作。手臂被挡住时，可根据手的位置补全动作。') : '关闭后仍可追踪手臂，能减少电脑负担。'"/>
     <small v-if="handTracking && state.preset && (!usesCamera || deviceLive)">
       {{deviceLive || source==='device'?'使用外接设备时，摄像头识别的手势只在预览里显示。':'身体动作已关闭，手势只在预览里显示。'}}
     </small>

@@ -59,7 +59,10 @@ export class VisionLane<T extends {time:number}, Options extends object> {
       this.sent=time
       this.timeout=window.setTimeout(()=>this.fail(),3000)
       // The face worker takes ownership last. Each other worker gets its own copy.
-      try { this.worker.postMessage({...options,image,time}) } catch { this.fail() }
+      try {
+        this.worker.postMessage({...options,image,time})
+        return true
+      } catch { this.fail() }
     }
   }
   stop() {

@@ -5,7 +5,7 @@ import { ScanFace, Video, FlipHorizontal2, CameraOff } from 'lucide-vue-next'
 import { send, previewChannel } from './useBridge'
 import FaceSettings from './FaceSettings.vue'
 import type { Values } from './faceTuning'
-import { connections, handColors, type Hand } from './hands'
+import { connections, handColors, type PreviewHand } from './hands'
 import HandDetail from './HandDetail.vue'
 const page = ref('追踪预览')
 const settings = ref<InstanceType<typeof FaceSettings>>()
@@ -16,7 +16,7 @@ const video = ref(true), landmarks = ref(true), mirror = ref(true)
 const active = ref(false), status = ref('已关闭'), fps = ref(0)
 const bodyStatus=ref(''), handStatus=ref('')
 const showHands=ref(false), aspect=ref(1)
-const handPoints=shallowRef<Pick<Hand,'points'|'side'>[]>([])
+const handPoints=shallowRef<PreviewHand[]>([])
 const hasShoulders=ref(false)
 const bodyFrame=shallowRef<Record<string,number>|null>(null)
 const frame = shallowRef<Record<string, number> | null>(null)

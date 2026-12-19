@@ -3,7 +3,7 @@ use glam::{Quat, Vec2, Vec3};
 use stage_core::{
     body::{Joint::*, Space},
     gltf_loader::load_glb_model,
-    hands::{HandPose, Side},
+    hands::{Anchor, ArmTarget, HandPose, Side},
     AvatarManifest, FaceFrame, LoadedModel, PhysicsSystem, RigAnimState,
 };
 use stage_render::CameraState;
@@ -138,6 +138,86 @@ fn screen_directions_follow_orbit_pan_and_lens_without_drift() {
             .world_pos(ids[&Hips])
             .abs_diff_eq(center, 1e-6));
     }
+}
+
+#[test]
+fn palms_and_ik_targets_follow_the_rendered_view() {
+    let (mut model, mut rig, mut physics) = sample(true);
+    let ids = rig.body.indices.clone();
+    let rest = |j| model.skeleton.world_pos(ids[&j]);
+    let length = rest(LeftUpperArm).distance(rest(LeftLowerArm))
+        + rest(LeftLowerArm).distance(rest(LeftHand));
+    let mut f = FaceFrame {
+        body_only: true,
+        ..Default::default()
+    };
+    f.pose.screen_root = Some([0.13, -0.10]);
+    let direction = Vec2::new(-0.6, 0.8);
+    let offset = Vec2::new(0.5, 0.33);
+    let mut worst = 0f32;
+    for orthographic in [true, false] {
+        for size in [(1920, 1080), (720, 1136), (480, 480)] {
+            for i in 0..24 {
+                let yaw = std::f32::consts::TAU * i as f32 / 24.;
+                let mut camera = CameraState {
+                    yaw,
+                    pitch: 0.38 * yaw.cos(),
+                    orthographic,
+                    distance: 2.15,
+                    ..Default::default()
+                };
+                camera.pan(70., -35., 720);
+                let view = camera.tracking_view(size);
+                let axes = camera
+                    .view_proj(size.0 as f32 / size.1 as f32)
+                    .0
+                    .transpose();
+                for sign in [1., -1.] {
+                    f.pose.hands.insert(
+                        Side::Left,
+                        HandPose {
+                            palm: Some(if sign > 0. {
+                                [0., 0., 0., 1.]
+                            } else {
+                                [0., 1., 0., 0.]
+                            }),
+                            direction: Some(direction.to_array()),
+                            target: Some(ArmTarget {
+                                anchor: Anchor::Shoulder,
+                                offset: [offset.x, offset.y, 0.23],
+                                pole: None,
+                            }),
+                            ..Default::default()
+                        },
+                    );
+                    rig.update_pose(&mut model, &mut physics, 1. / 60., Some(&f), &[], &view);
+                    let pos = |j| model.skeleton.world_pos(ids[&j]);
+                    let wrist = pos(LeftHand);
+                    let aim =
+                        pos(LeftUpperArm) + axes.transform_vector3(offset.extend(0.)) * length;
+                    let p = pixel(&camera, size, wrist);
+                    let err = p.distance(pixel(&camera, size, aim));
+                    worst = worst.max(err);
+                    assert!(err < 0.01, "{err}px {camera:?}");
+                    let actual = (pixel(&camera, size, pos(LeftMiddleProximal)) - p).normalize();
+                    assert!(direction.dot(actual) > 0.99999);
+                    let normal = (pos(LeftMiddleProximal) - wrist)
+                        .cross(pos(LeftIndexProximal) - pos(LeftLittleProximal))
+                        .normalize();
+                    let toward = if orthographic {
+                        axes.z_axis.truncate()
+                    } else {
+                        (camera.pos() - wrist).normalize()
+                    };
+                    assert!(
+                        normal.dot(toward) * sign > 0.999,
+                        "wrong side {normal:?} {toward:?}"
+                    );
+                }
+            }
+        }
+    }
+    println!("Maximum projected wrist error {worst} pixels");
 }
 
 #[test]

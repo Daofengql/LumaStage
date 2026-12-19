@@ -15,7 +15,8 @@ export type Preset = {
 }
 type Capabilities = {
   first_person:boolean, blink:boolean, follow_cursor:boolean, idle:boolean, idle_stance:boolean, idle_arms:boolean, relax_arms:boolean, idle_fingers:boolean, face:boolean, body:boolean,
-  lean:boolean, arms:boolean, wrists:boolean, fingers:boolean, legs:boolean, position:boolean, sway:boolean, emission:boolean
+  lean:boolean, arms:boolean, wrists:boolean, fingers:boolean, palm_rotation:boolean, arm_ik:boolean, face_hand:boolean,
+  legs:boolean, position:boolean, sway:boolean, emission:boolean
 }
 type Avatar = {
   name:string, id:string, capabilities:Capabilities,

@@ -45,9 +45,29 @@ const segments = [
 type XY = [number,number]
 export type HipOrigin = { x:number,y:number,scale:number }
 export type HandRegion={x:number,y:number,size:number}
+export type ArmPoints={shoulder?:XY,elbow?:XY}
 export type Limbs = {
   handRegions?:HandRegion[]
-  directions:Record<string,XY>, lines:[XY,XY][], center?:HipOrigin, wrists:{left?:XY,right?:XY}
+  arms:Record<'left'|'right',ArmPoints>
+  armSpan?:number
+  head?:{x:number,y:number,size:number}
+  directions:Record<string,XY>, lines:[XY,XY,string?][], center?:HipOrigin, wrists:{left?:XY,right?:XY}
+}
+
+// The body model sometimes retains a good head outline when a hand
+// obscures a face. Require consistent eyes, ears and shoulder geometry
+// before using it as a lower-priority reference for a hand position.
+function poseHead(points:Point[],width:number,ratio:number) {
+  const [l,r,a,b,sl,sr]=[2,5,7,8,11,12].map(i=>points[i])
+  if(![l,r,a,b,sl,sr].every(p=>visible(p) && p.visibility>=.75)) return
+  const span=(p:Point,q:Point)=>Math.hypot(p.x-q.x,(p.y-q.y)*ratio)
+  const eyes=span(l,r), ears=span(a,b), shoulders=span(sl,sr)
+  if(!(l.x>r.x && a.x>b.x && sl.x>sr.x && ears*width>=16 &&
+    eyes>.25*ears && eyes<.68*ears && ears>.18*shoulders && ears<.62*shoulders)) return
+  const x=(l.x+r.x)/2,y=(l.y+r.y)/2
+  const drop=((sl.y+sr.y)/2-y)*ratio
+  if(drop<.6*ears || drop>2.7*ears || Math.abs(x-(sl.x+sr.x)/2)>.72*shoulders) return
+  return {x,y,size:(ears+eyes*2.2)/2}
 }
 
 export function limbs(points:Point[]|undefined,width:number,height:number):Limbs|null {
@@ -63,7 +83,7 @@ export function limbs(points:Point[]|undefined,width:number,height:number):Limbs
     // At less than a few pixels the angle changes wildly between frames.
     if (length*width<5 || length<.01) continue
     directions[name]=[x/length,y/length]
-    lines.push([[a.x,a.y],[b.x,b.y]])
+    lines.push([[a.x,a.y],[b.x,b.y],name])
   }
   const l=points[23],r=points[24],sl=points[11],sr=points[12]
   let center:HipOrigin|undefined
@@ -75,11 +95,20 @@ export function limbs(points:Point[]|undefined,width:number,height:number):Limbs
       if(torso>.09) center={x,y,scale:1/torso}
     }
   }
-  const wrist=(p?:Point):XY|undefined=>visible(p)?[p.x,p.y]:undefined
-  const wrists={left:wrist(points[15]),right:wrist(points[16])}
+  const xy=(p?:Point):XY|undefined=>visible(p)?[p.x,p.y]:undefined
+  const wrists={left:xy(points[15]),right:xy(points[16])}
+  const arms={
+    left:{shoulder:xy(sl),elbow:xy(points[13])},
+    right:{shoulder:xy(sr),elbow:xy(points[14])},
+  }
+  // Projected arm reach, in image widths. Prefer a visible torso over
+  // shoulder separation, which contracts sharply in a side view.
+  const armSpan=center ? 1.12/center.scale : visible(sl)&&visible(sr)&&sl.x-sr.x>.07
+    ? 1.55*Math.hypot(sl.x-sr.x,(sl.y-sr.y)*ratio) : undefined
   const regions=center && wrists.left && wrists.right
     ? handRegions(wrists.left,wrists.right,width/center.scale,width,height) : undefined
-  return lines.length || wrists.left || wrists.right ? {directions,lines,center,wrists,handRegions:regions} : null
+  return lines.length || wrists.left || wrists.right || (armSpan && arms.left.shoulder)
+    ? {directions,lines,center,wrists,arms,armSpan,handRegions:regions,head:poseHead(points,width,ratio)} : null
 }
 
 // The palm detector resizes its input to a small square. In a full-length

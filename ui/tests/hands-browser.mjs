@@ -3,7 +3,7 @@
 import { chromium } from 'playwright-core'
 import assert from 'node:assert/strict'
 import { resolve, basename, dirname, join } from 'node:path'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const dist=resolve(dirname(fileURLToPath(import.meta.url)), '../dist')
@@ -167,6 +167,25 @@ try {
     }
     await waitForFrames(2)
     await shot(preview,'hands-small')
+    // In this photo the subject's right palm crosses the forehead. Shoulders
+    // are unreliable. At the original scale the face and both palms resolve.
+    const atForehead=()=>page.waitForFunction(()=>{
+      const m=window.messages.at(-1), hands=m?.body?.pose?.hands
+      const target=hands?.right?.target
+      return m?.frame && target?.anchor==='face' &&
+        Math.abs(target.offset[0])<.7 && target.offset[1]>.45 &&
+        ['left','right'].every(side=>{
+          const q=hands[side]?.palm
+          return q && Math.abs(Math.hypot(...q)-1)<.001 && 1-2*(q[0]**2+q[1]**2)>.42
+        }) && m
+    },undefined,{timeout:20000})
+    await preview.setViewportSize({width:800,height:522})
+    await change('woman_hands',640,960,1)
+    await atForehead()
+    await preview.waitForFunction(()=>[...document.querySelectorAll('figure')].every(el=>el.textContent.includes('掌心朝镜头')) &&
+      document.querySelectorAll('figure')[1]?.textContent.includes('手臂位置为估算'))
+    await shot(preview,'forehead')
+    console.log('both palms face the camera and the right palm is positioned above the eyes')
     if(existsSync(join(fixtures,'male_full_height_hands.jpg'))){
       // Wide landscape framing leaves few original pixels on each hand.
       await change('male_full_height_hands',1280,720,1)
@@ -195,10 +214,16 @@ try {
     await shot(preview,'hands-pointing')
     await preview.close()
     await page.evaluate(()=>window.__stageSync({previewOpen:false}))
+    await change('woman_hands',640,960,1)
+    await waitForFrames(6)
+    const frame=await (await atForehead()).jsonValue()
+    if(process.env.LUMASTAGE_SHOTS)
+      writeFileSync(join(process.env.LUMASTAGE_SHOTS,'forehead.json'),JSON.stringify(frame))
+    console.log('reacquired face and hands with preview closed')
     await change('fist')
     await page.waitForFunction(()=>{
       const hand=window.messages.at(-1)?.body?.pose?.hands?.right
-      return hand && hand.bend.slice(1).every(finger=>finger[1]>1)
+      return hand && !hand.target && hand.bend.slice(1).every(finger=>finger[1]>1)
     },undefined,{timeout:20000})
     assert.equal(await camera.getAttribute('aria-checked'),'true')
     const stops=()=>page.evaluate(()=>window.stoppedWorkers)

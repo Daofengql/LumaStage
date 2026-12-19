@@ -1,6 +1,8 @@
 import { ref, watch } from 'vue'
 import { hipOffset, type HipOrigin } from './shoulders'
 import { BodyTracker } from './bodyTracker'
+import { palmFacing } from './hands'
+import { previewLines } from './armRecovery'
 import FaceWorker from './faceWorker?worker&inline'
 import { CameraFilter, loadProfile, storageKey, rigFrame, type Values } from './faceTuning'
 import { send, state, previewChannel } from './useBridge'
@@ -275,25 +277,28 @@ export async function startCamera() {
       if (data.error) return inferenceError()
       const now=performance.now()
       const full=bodyMode.value==='full'
-      const {pose,limbs,status,hands,handStatus:statusHands}=body!.sample(now,full,handTracking.value)
+      const {pose,limbs,status,hands,handStatus:statusHands,directions,recovered}=
+        body!.sample(now,full,handTracking.value,data.face)
       handStatus.value=statusHands
       data.handStatus=statusHands
-      if(data.image) data.hands=hands.map(({side,points})=>({side,points}))
+      if(data.image) data.hands=hands.map(({side,points,pose})=>({
+        side,points,facing:palmFacing(pose.palm),estimated:!!recovered[side]
+      }))
       const torso=bodyMode.value==='off' ? null : pose
       bodyStatus.value=bodyMode.value==='off' ? '已关闭' : status
       data.bodyStatus=bodyStatus.value
       data.shoulders=torso?.line
       data.axis=torso?.axis
-      data.lines=limbs?.lines
+      if(data.image) data.lines=previewLines(limbs,hands,recovered)
       currentHip.value=limbs?.center
       const angles = { body_roll: torso?.body_roll ?? profile.neutral.body_roll,
         body_yaw: torso?.body_yaw ?? profile.neutral.body_yaw }
       const tuned=torsoFilter.process({...profile.neutral,...angles},profile,now)
       const root=hipOffset(hipOrigin.value,currentHip.value)
-      const hasDirections=limbs && Object.keys(limbs.directions).length>0
+      const hasDirections=Object.keys(directions).length>0
       const bodyFrame=torso || hasDirections || root || hands.length ? {
         body_roll:tuned.body_roll,body_yaw:tuned.body_yaw,
-        pose:{directions:limbs?.directions??{},screen_root:root,
+        pose:{directions,screen_root:root,
           hands:hands.length?Object.fromEntries(hands.map(hand=>[hand.side,hand.pose])):undefined}
       } : null
       data.bodyFrame=bodyFrame
@@ -334,7 +339,8 @@ export async function startCamera() {
           const time=performance.now()
           if (bodyMode.value!=='off') body!.update(image,time,bodyMode.value==='full',handTracking.value)
           else body!.stop()
-          worker!.postMessage({ image, time, preview: !!state.previewOpen }, [image])
+          worker!.postMessage({ image, time, hands:bodyMode.value==='full' && handTracking.value,
+            preview: !!state.previewOpen }, [image])
         } finally {
           value.close()
         }

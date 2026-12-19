@@ -98,6 +98,40 @@ def check_idle(idle, output, caps, bind):
     print(f"{output.name}: idle poses passed, maximum foot drift {idle['max_foot_drift_m']} m")
 
 
+def check_hands(frames, output, caps, bind, eyes):
+    from PIL import Image, ImageChops
+    if not caps["face_hand"]:
+        require(not frames, "unexpected hand contact frames")
+        return
+    require([f["image"] for f in frames] == ["20_palms.png", "21_hand_backs.png", "22_brow.png"],
+            "missing palm or brow probes")
+    images = []
+    for frame in frames:
+        with Image.open(output / frame["image"]) as image:
+            images.append(image.convert("RGB"))
+        pos = frame["positions_m"]
+        require(set(pos) == set(bind), "missing hand pose joints")
+        for side in ("left", "right"):
+            u, l, w = [side + "_" + part for part in ("upper_arm", "lower_arm", "hand")]
+            for a, b in ((u, l), (l, w)):
+                length = math.dist(bind[a]["world_position"], bind[b]["world_position"])
+                require(abs(math.dist(pos[a], pos[b]) - length) < 2e-5, f"{side} arm stretched")
+            require(pos[w][1] > pos[u][1] and pos[w][2] > eyes[2], f"{side} wrist below shoulder or behind face")
+            if caps["palm_rotation"] and frame is not frames[-1]:
+                finger = pos[side + "_middle_proximal"]
+                index = pos[side + "_index_proximal"]
+                pinky = pos[side + "_little_proximal"]
+                # Signed projected area of the measured palm, seen from the front.
+                area = ((finger[0]-pos[w][0])*(index[1]-pinky[1])
+                        - (finger[1]-pos[w][1])*(index[0]-pinky[0]))
+                sign = (1 if side == "left" else -1) * (1 if frame is frames[0] else -1)
+                require(area*sign > 0, f"{side} palm did not turn")
+    if caps["palm_rotation"]:
+        require(ImageChops.difference(images[0], images[1]).getbbox(), "palm flip invisible")
+    require(ImageChops.difference(images[0], images[2]).getbbox(), "brow pose unchanged")
+    print(f"{output.name}: face-relative hand poses and arm lengths passed")
+
+
 def exercise(engine, schemas, temp, gpu):
     count = 0
     for name in ["nova-motion", "nova-studio", "orbit-step"]:
@@ -126,9 +160,9 @@ def exercise(engine, schemas, temp, gpu):
         caps = report["capabilities"]
         require(all(caps[k] for k in ("blink", "face", "body", "lean", "idle", "follow_cursor")), "missing shared capabilities")
         require(caps["sway"] == (source.name == "nova-motion"), "incorrect sway support")
-        for key in ("fingers", "idle_fingers"):
+        for key in ("fingers", "idle_fingers", "palm_rotation"):
             require(caps[key] == (source.name == "orbit-step"), f"incorrect {key} support")
-        for key in ("arms", "wrists", "legs", "position", "first_person", "idle_arms", "relax_arms", "idle_stance"):
+        for key in ("arms", "wrists", "arm_ik", "face_hand", "legs", "position", "first_person", "idle_arms", "relax_arms", "idle_stance"):
             require(caps[key] == (source.name != "nova-studio"), f"incorrect {key} support")
         first = report["first_person"]
         if caps["first_person"]:
@@ -174,6 +208,7 @@ def exercise(engine, schemas, temp, gpu):
             require(audit["hit_probes"] == 2, "missing transparent or solid hit test")
             check_eyes(audit["first_person"], output, caps["first_person"])
             check_idle(audit["idle"], output, caps, bind)
+            check_hands(audit["hands"], output, caps, bind, first and first["position_m"])
             for image in ["03_transparent.png", "04_pet.png"]:
                 alpha = Image.open(output / image).getchannel("A")
                 require(alpha.getextrema() == (0, 255), "incorrect transparent background")
@@ -351,6 +386,17 @@ def main():
     hand = {"bend": flex}
     other = {"direction": [0.6, 0.8], "bend": flex, "spread": [0, 0.2, 0, -0.1, -0.3]}
     control.validate({"pose": {"hands": {"left": hand}}})
+    target = {"anchor": "face", "offset": [0.5, -0.22, 0.1]}
+    for anchor in ("face", "shoulder"):
+        control.validate({"pose": {"hands": {"left": {**hand, "palm": [0, 0, 0, 1],
+                                                       "target": {**target, "anchor": anchor, "pole": [0, -1]}}}}})
+    for bad in [None, {}, {**target, "anchor": "eye"}, {**target, "offset": [0, 0, -0.1]},
+                {**target, "offset": [0, 0, 1.1]}, {**target, "offset": [-2.1, 0, 0]},
+                {**target, "offset": [0, 0]}, {**target, "pole": None}, {**target, "pole": [0, 0]},
+                {**target, "xyz": [0, 0, 0]}]:
+        require(not control.is_valid({"pose": {"hands": {"left": {**hand, "target": bad}}}}), f"bad target: {bad}")
+    for bad in [None, [0, 1, 2], [0, 0, 0, 0], [0, 0, 0, 11]]:
+        require(not control.is_valid({"pose": {"hands": {"right": {**hand, "palm": bad}}}}), f"bad palm: {bad}")
     control.validate({"pose": {"hands": {"left": hand, "right": other},
                                "joints": {"right_index_distal": [0, 0, 0, 1]},
                                "directions": {"left_lower_arm": [1, 0]}}})

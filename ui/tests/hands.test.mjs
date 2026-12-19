@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { detectHands, assignHands, bodyInsideHand, connections, HandHistory } from '../src/hands.ts'
+import { detectHands, assignHands, bodyInsideHand, connections, HandHistory, palmFacing } from '../src/hands.ts'
 import { limbs, handRegions } from '../src/shoulders.ts'
 
 const near=(a,b)=>assert.ok(Math.abs(a-b)<1e-5, a+' != '+b)
@@ -67,6 +67,44 @@ test('edge-on palms omit ambiguous direction without losing measurable fingers',
   const pose=sample(p).pose
   assert.equal(pose.direction,undefined)
   assert.ok(pose.bend.flat().every(Number.isFinite))
+})
+test('turning a palm through a half turn does not change finger curl or invert the other side',()=>{
+  for(const side of ['Right','Left']){
+    for(let step=0;step<=16;step++){
+      const theta=step*Math.PI/16
+      const cs=Math.cos(theta),sn=Math.sin(theta)
+      const rotated=hand([[],[.3,1,.4]]).map(({x,y,z})=>{
+        x*=side==='Left'?-1:1
+        // Positive rotation about stage Y. Detector coordinates have +Z away.
+        return {x:x*cs-z*sn,y,z:z*cs+x*sn}
+      })
+      const c=sample(rotated,{side})
+      const [h]=assignHands([c],{},.75)
+      near(Math.hypot(...h.pose.palm),1)
+      near(palmFacing(h.pose.palm),cs)
+      near(h.pose.bend[1][1],.94)
+      const [x,y,z,w]=h.pose.palm
+      near(2*(x*z+y*w),sn)
+      near(1-2*(x*x+z*z),1)
+      const [again]=assignHands([c],{},.75)
+      assert.deepEqual(again.pose.palm,h.pose.palm)
+    }
+  }
+})
+test('a confident label by the head can overcome an occluded, distant wrist',()=>{
+  const c=sample()
+  const wrist={left:[.05,.95]}
+  assert.equal(assignHands([c],wrist,.75,()=>false).length,0)
+  assert.equal(assignHands([c],wrist,.75,()=>true)[0].side,'left')
+  assert.equal(assignHands([{...c,score:.67}],wrist,.75,()=>true).length,0)
+})
+test('tiny or nearly collinear palm widths omit twist and retain measured direction',()=>{
+  const pts=hand()
+  pts[17].x=pts[5].x-1
+  const h=sample(pts)
+  assert.deepEqual(h.pose.direction,[0,1])
+  assert.equal(h.pose.palm,undefined)
+  assert.equal(palmFacing(h.pose.palm),undefined)
 })
 test('incomplete, tiny, nonfinite or degenerate landmark sets are ignored',()=>{
   assert.equal(sample(hand().slice(0,20)),undefined)

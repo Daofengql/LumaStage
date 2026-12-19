@@ -25,7 +25,9 @@ const consoleSize={width:892,height:652}
 const smallConsole={width:720,height:530}
 const previewSize={width:800,height:522}
 const smallPreview={width:610,height:410}
-const checkBody=(page,predicate)=>page.waitForFunction(predicate,undefined,{timeout:18000})
+// A full-screen stage may occlude the console and pause its animation frames.
+// The control messages still arrive, so poll them independently of painting.
+const checkBody=(page,predicate)=>page.waitForFunction(predicate,undefined,{timeout:18000,polling:100})
 async function checkUI(page,name,size) {
   if(size) await page.setViewportSize(size)
   await page.mouse.move(0,0)
@@ -76,7 +78,7 @@ async function run(test, fixture) {
   })
   const exited = once(app, 'exit')
   // A wedged WebView must not leave the isolated full-screen instance open.
-  const watchdog=setTimeout(()=>{ if(app.exitCode===null) app.kill() },test===glassesAndFit?60000:180000)
+  const watchdog=setTimeout(()=>{ if(app.exitCode===null) app.kill() },test===glassesAndFit && !process.env.LUMASTAGE_STRESS?60000:180000)
   let browser, page
   try {
     for (let i = 0; i < 80; i++) {
@@ -115,6 +117,7 @@ async function run(test, fixture) {
     assert.deepEqual(errors, [])
     console.log(test.name, 'passed')
   } catch (error) {
+    if(test===glassesAndFit) console.error('Last first-person state',await page?.evaluate(()=>window.testState?.glasses).catch(()=>null))
     console.error(await page?.locator('body').innerText().catch(() => ''))
     throw error
   } finally {
@@ -615,6 +618,40 @@ async function bustAndPreview(test) {
   await again.getByText('面捕已关闭', { exact: true }).waitFor()
 }
 
+async function palmRecovery(test) {
+  const { page, app } = test
+  const button=buttons(page)
+  await button('角色库').click()
+  await page.locator('.entry').filter({ hasText: '小轨 · 舞步' }).click()
+  await checkBody(page,()=>window.testState.avatar?.capabilities?.palm_rotation &&
+    window.testState.avatar.capabilities.arm_ik && window.testState.avatar.capabilities.face_hand)
+  await button('舞台').click()
+  const { preview, toggle } = await selectCamera(test,true)
+  await preview.getByText('正在追踪面部',{exact:true}).waitFor({timeout:30000})
+  await buttons(preview)('放大双手').click()
+  await preview.waitForFunction(()=>document.querySelectorAll('figure circle').length===42 &&
+    [...document.querySelectorAll('figure')].every(el=>el.textContent.includes('掌心朝镜头')) &&
+    document.querySelectorAll('figure')[1].textContent.includes('手臂位置为估算'),undefined,{timeout:30000})
+  await checkBody(page,()=>window.testState.body_input?.hands===2)
+  await checkUI(preview,'face-and-hands',previewSize)
+  await checkUI(preview,'face-and-hands-small',smallPreview)
+  const closed = preview.waitForEvent('close')
+  closeWindow(app.pid,'面捕预览')
+  await closed
+  const before=await page.evaluate(()=>window.framesSent)
+  await delay(1200)
+  assert((await page.evaluate(()=>window.framesSent))>before+3)
+  await checkBody(page,()=>window.testState.body_input?.hands===2)
+  const hands=page.getByRole('switch',{name:'手部追踪'})
+  await hands.click()
+  await checkBody(page,()=>!window.testState.body_input?.hands)
+  assert.equal(await toggle.getAttribute('aria-checked'),'true')
+  await hands.click()
+  await checkBody(page,()=>window.testState.body_input?.hands===2)
+  await toggle.click()
+  await checkBody(page,()=>!window.testState.body_input)
+}
+
 async function fullBody(test) {
   const { page } = test
   const button = buttons(page)
@@ -934,6 +971,7 @@ assert u.UnregisterHotKey(None,1)`],{windowsHide:true,timeout:12000})
 // real tray is needed to test hiding the console without closing the app.
 const checks = [[glassesAndFit], [firstLaunch], [stageAndSaves]]
 if (fixtures) checks.push([libraryAndRecovery], [bustAndPreview, 'tilt-camera.y4m'], [fullBody, 'full-camera.y4m'])
+if (fixtures && existsSync(join(fixtures,'hand-camera.y4m'))) checks.push([palmRecovery,'hand-camera.y4m'])
 const selected = process.argv.slice(4)
 for (const name of selected) assert(checks.some(([test])=>test.name===name), 'Unknown or unavailable test: '+name)
 for (const [test,fixture] of checks) {

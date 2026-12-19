@@ -3,6 +3,9 @@
 use super::*;
 use crate::hands::{HandPose, Side, DIGITS};
 
+#[path = "recovery.rs"]
+mod recovery;
+
 fn generated(
     yaw: f32,
     scale: f32,

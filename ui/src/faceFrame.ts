@@ -1,4 +1,19 @@
 import type { FaceLandmarkerResult } from '@mediapipe/tasks-vision'
+import type { FaceReference } from './armRecovery'
+
+// Use fixed eye corners instead of the moving irises. Face depth is
+// relative to the skull and is only meaningful for distances on the face.
+export function faceReference(p:FaceLandmarkerResult['faceLandmarks'][number]|undefined,
+  width:number,height:number,time:number):FaceReference|undefined {
+  if(!p || !(width>0 && height>0)) return
+  const corners=[p[33],p[133],p[362],p[263]]
+  if([...corners,p[234],p[454]].some(q=>!q || ![q.x,q.y,q.z].every(Number.isFinite))) return
+  const x=corners.reduce((s,q)=>s+q.x,0)/4, y=corners.reduce((s,q)=>s+q.y,0)/4
+  const a=p[234], b=p[454]
+  const size=Math.hypot(a.x-b.x,(a.y-b.y)*height/width,a.z-b.z)
+  if(size*width<24 || size>1.25 || x<0 || x>1 || y<0 || y>1) return
+  return {x,y,size,time}
+}
 
 // MediaPipe returns a column-major transform. Extract YXZ rotation;
 // the rig negates pitch when it constructs its head quaternion.

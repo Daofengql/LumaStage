@@ -26,13 +26,15 @@ pub fn run_verify_suite(out_dir: &Path, path: &Path) -> anyhow::Result<()> {
     ))?;
 
     let t0 = std::time::Instant::now();
+    let package = AvatarPackage::load(path)?;
+    let mut rig = RigAnimState::new(&package.model, &package.manifest)?;
+    let caps = rig.capabilities(&package);
     let AvatarPackage {
         manifest,
         mut model,
         physics: phys_cfg,
-    } = AvatarPackage::load(path)?;
+    } = package;
     let mut physics = PhysicsSystem::from_config(&model.skeleton, &phys_cfg);
-    let mut rig = RigAnimState::new(&model, &manifest)?;
     let mut renderer = Renderer::new(
         device,
         queue,
@@ -297,8 +299,21 @@ pub fn run_verify_suite(out_dir: &Path, path: &Path) -> anyhow::Result<()> {
         &cam_full,
         &st,
     )?;
+    let hands = if caps.face_hand {
+        verify_hands(
+            out_dir,
+            &mut renderer,
+            &mut rig,
+            &mut model,
+            &mut physics,
+            &cam_head,
+            &st,
+        )?
+    } else {
+        Vec::new()
+    };
     let eyes = verify_first_person(out_dir, &mut renderer, &mut rig, &mut model, &st)?;
-    let audit = serde_json::json!({"idle":idle,"first_person":eyes,"hit_probes":probes,"id":manifest.id, "projections":projections,"kind":manifest.kind,
+    let audit = serde_json::json!({"idle":idle,"hands":hands,"first_person":eyes,"hit_probes":probes,"id":manifest.id, "projections":projections,"kind":manifest.kind,
         "joints":rig.body.indices.len(), "segments":rig.body.segments(),"actions":rig.actions.clips.iter().map(|c| &c.id).collect::<Vec<_>>(),
         "torso_joints":rig.torso_joints(), "load_ms": load_ms, "cpu_step_us": sim_us, "primitives": model.primitives.len(), "physbones": n_pb, "colliders": n_col, "constraints": n_con });
     std::fs::write(
@@ -306,6 +321,77 @@ pub fn run_verify_suite(out_dir: &Path, path: &Path) -> anyhow::Result<()> {
         serde_json::to_string_pretty(&audit)?,
     )?;
     Ok(())
+}
+
+/// No arm directions or finger names. A rig with a single mapped arm or
+/// simple mittens can run the same contact probes as a full finger rig.
+fn verify_hands(
+    out: &Path,
+    renderer: &mut Renderer,
+    rig: &mut RigAnimState,
+    model: &mut stage_core::LoadedModel,
+    physics: &mut PhysicsSystem,
+    camera: &CameraState,
+    lights: &LightSettings,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    use glam::{Quat, Vec3};
+    use stage_core::hands::{Anchor, ArmTarget, HandPose, Side};
+    let mut frames = Vec::new();
+    let view = camera.tracking_view(renderer.output_size);
+    rig.idle_enabled = false;
+    for (file, back, brow) in [
+        ("20_palms.png", false, false),
+        ("21_hand_backs.png", true, false),
+        ("22_brow.png", false, true),
+    ] {
+        let mut f = FaceFrame {
+            roll: if brow { 0.25 } else { 0. },
+            conf: 1.,
+            ..Default::default()
+        };
+        for (side, sign) in [(Side::Left, 1.), (Side::Right, -1.)] {
+            let raised = brow && side == Side::Right;
+            let palm = if raised {
+                Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2)
+            } else if back {
+                Quat::from_rotation_y(std::f32::consts::PI)
+            } else {
+                Quat::IDENTITY
+            };
+            let offset = if raised {
+                [0.25, 0.58, 0.1]
+            } else {
+                [0.48 * sign, -0.16, 0.1]
+            };
+            f.pose.hands.insert(
+                side,
+                HandPose {
+                    palm: Some(palm.to_array()),
+                    direction: Some((palm * Vec3::Y).truncate().to_array()),
+                    target: Some(ArmTarget {
+                        anchor: Anchor::Face,
+                        offset,
+                        pole: None,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        for _ in 0..32 {
+            rig.update_pose(model, physics, 1. / 60., Some(&f), &[], &view);
+        }
+        let sk = &model.skeleton;
+        let mut points = std::collections::BTreeMap::new();
+        for (&role, &id) in &rig.body.indices {
+            let position = sk.world_pos(id);
+            anyhow::ensure!(position.is_finite(), "invalid joint after hand solve");
+            points.insert(role, position.to_array());
+        }
+        renderer.upload_dirty_morphs(model);
+        renderer.render_to_png(&out.join(file), model, camera, lights)?;
+        frames.push(serde_json::json!({"image":file, "positions_m":points}));
+    }
+    Ok(frames)
 }
 
 /// Probe a character pixel and an empty pixel picked from the actual image.

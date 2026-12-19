@@ -39,9 +39,56 @@ impl TrackingView {
         Quat::from_axis_angle(self.back, angle)
     }
 
-    fn in_front(&self, p: Vec3) -> bool {
+    pub(crate) fn in_front(&self, p: Vec3) -> bool {
         let clip = self.clip * p.extend(1.);
         clip.is_finite() && clip.w > 0. && clip.z >= 0.
+    }
+
+    pub(crate) fn toward_eye(&self, p: Vec3) -> Vec3 {
+        self.eye
+            .map_or(self.back, |eye| (eye - p).normalize_or(self.back))
+    }
+
+    pub(crate) fn toward_camera(&self) -> Vec3 {
+        self.back
+    }
+
+    // Move toward the lens along the local projection ray. Unlike changing
+    // world Z this retains the requested screen point in a panned close-up.
+    pub(crate) fn at_depth(&self, p: Vec3, depth: f32) -> Vec3 {
+        let ray = self.toward_eye(p);
+        let target = p + ray * (depth / ray.dot(self.back).max(0.1));
+        if self.in_front(target) {
+            target
+        } else {
+            p
+        }
+    }
+
+    pub(crate) fn palm_rotation(&self, p: Vec3, q: Quat, dir: Option<[f32; 2]>) -> Option<Quat> {
+        if !self.in_front(p) || !q.is_finite() {
+            return None;
+        }
+        let basis = glam::Mat3::from_cols(self.right.try_normalize()?, self.up, self.back);
+        let ray = self.toward_eye(p);
+        let mut world = (swing_arc(self.back, ray) * Quat::from_mat3(&basis) * q).normalize();
+        // The metric hand fit provides depth and twist. Its projected
+        // azimuth may differ from the more precise image landmarks.
+        if let Some(dir) = dir {
+            let along = world * Vec3::Y;
+            let observed = along.reject_from_normalized(ray);
+            if observed.length_squared() > 0.025 {
+                let desired = self
+                    .offset(dir)
+                    .reject_from_normalized(ray)
+                    .try_normalize()?;
+                let angle = ray
+                    .dot(observed.cross(desired))
+                    .atan2(observed.dot(desired));
+                world = (Quat::from_axis_angle(ray, angle) * world).normalize();
+            }
+        }
+        world.is_finite().then_some(world)
     }
 
     /// Inverse projection for a direction, with bone length fixed. At a pivot P,

@@ -527,7 +527,9 @@ mod tests {
         let mut commands = vec![];
         let packet = |amount: f32, dir: [f32; 2]| {
             serde_json::to_vec(&serde_json::json!({"pose":{"hands":{"left":{
-                "direction":dir,"bend":vec![[amount;3];5],"spread":[0.,amount*0.4,0.,0.,0.]
+                "direction":dir,"bend":vec![[amount;3];5],"spread":[0.,amount*0.4,0.,0.,0.],
+                "palm":[0.,amount,0.,1.-amount],
+                "target":{"anchor":"face","offset":[amount,-0.1,0.1],"pole":dir}
             }}}}))
             .unwrap()
         };
@@ -543,6 +545,11 @@ mod tests {
         assert!((hand.spread[1] - 0.4 * flex).abs() < 1e-5);
         let [x, y] = hand.direction.unwrap();
         assert!(x > 0. && y > 0. && (x * x + y * y - 1.).abs() < 1e-5);
+        let palm = glam::Quat::from_array(hand.palm.unwrap());
+        assert!(palm.is_normalized() && palm.y > 0. && palm.w > 0.);
+        let target = hand.target.unwrap();
+        assert!((target.offset[0] - flex).abs() < 1e-5);
+        assert_eq!(target.pole, hand.direction);
         let mut full = f.pose;
         full.joints
             .insert(stage_core::body::Joint::Head, [0., 0., 0., 1.]);
@@ -579,6 +586,19 @@ mod tests {
             json!({"left":{"bend":bend,"direction":null}}),
             json!({"left":{"bend":bend,"direction":[1,0,1]}}),
             json!({"left":{"bend":bend,"direction":[10,10]}}),
+            json!({"left":{"bend":bend,"palm":null}}),
+            json!({"left":{"bend":bend,"palm":[0,0,0,0]}}),
+            json!({"left":{"bend":bend,"palm":[0,0,0]}}),
+            json!({"left":{"bend":bend,"palm":[0,0,0.001,0]}}),
+            json!({"left":{"bend":bend,"palm":[6,6,6,6]}}),
+            json!({"left":{"bend":bend,"target":null}}),
+            json!({"left":{"bend":bend,"target":{"anchor":"head","offset":[0,0,0]}}}),
+            json!({"left":{"bend":bend,"target":{"anchor":"face","offset":[0,0,-0.01]}}}),
+            json!({"left":{"bend":bend,"target":{"anchor":"face","offset":[0,0,1.01]}}}),
+            json!({"left":{"bend":bend,"target":{"anchor":"face","offset":[0,2.01,0]}}}),
+            json!({"left":{"bend":bend,"target":{"anchor":"face","offset":[0,0,0],"test":1}}}),
+            json!({"left":{"bend":bend,"target":{"anchor":"face","offset":[0,0,0],"pole":null}}}),
+            json!({"left":{"bend":bend,"target":{"anchor":"shoulder","offset":[0,0,0],"pole":[0,0]}}}),
             json!({"left":{"bend":bend,"spread":[0,0,0,0]}}),
             json!({"left":{"bend":bend,"spread":[-0.61,0,0,0,0]}}),
             json!({"right":{"bend":vec![[0.;3];4]}}),

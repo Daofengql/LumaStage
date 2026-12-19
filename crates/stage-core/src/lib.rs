@@ -4,6 +4,7 @@ pub mod body;
 pub mod first_person;
 pub mod fitting;
 pub mod gltf_loader;
+mod hand_ik;
 pub mod hands;
 mod idle;
 #[cfg(test)]

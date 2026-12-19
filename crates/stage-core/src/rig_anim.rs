@@ -123,6 +123,7 @@ pub struct RigAnimState {
     pub active_expr_id: Option<String>,
     pub idle_enabled: bool,
     idle: crate::idle::Idle,
+    hand_ik: crate::hand_ik::HandIk,
     pub physics_enabled: bool,
     pub cursor_follow: bool,
     pub jaw_locked: bool,
@@ -153,6 +154,9 @@ pub struct Capabilities {
     pub lean: bool,
     pub arms: bool,
     pub wrists: bool,
+    pub palm_rotation: bool,
+    pub arm_ik: bool,
+    pub face_hand: bool,
     pub fingers: bool,
     pub legs: bool,
     pub position: bool,
@@ -187,6 +191,9 @@ impl RigAnimState {
             body: lean || !rig.indices.is_empty(),
             lean,
             wrists: rig.hands.iter().any(Option::is_some),
+            palm_rotation: rig.hands.iter().flatten().any(|h| h.has_palm()),
+            arm_ik: rig.arms.iter().any(Option::is_some),
+            face_hand: self.hand_ik.has_face(),
             fingers: rig
                 .hands
                 .iter()
@@ -278,6 +285,11 @@ impl RigAnimState {
             cursor_ndc: (0.0, 0.0),
             wind_strength: 0.0,
             idle: crate::idle::Idle::new(model, &body, &torso),
+            hand_ik: crate::hand_ik::HandIk::new(
+                model,
+                &body,
+                manifest.first_person.as_ref().and_then(|d| d.eye_offset_m),
+            ),
             torso,
             b_neck: find(Joint::Neck),
             b_head: find(Joint::Head),
@@ -303,6 +315,7 @@ impl RigAnimState {
             return None;
         }
         self.idle.reset();
+        self.hand_ik.reset();
         let sk = &mut model.skeleton;
         sk.reset_to_rest();
         sk.update_world_matrices();
@@ -479,6 +492,8 @@ impl RigAnimState {
             }
             sk.set_world_rot(id, target.normalize());
         }
+        self.hand_ik
+            .apply(sk, &self.body, &input.unwrap_or(&neutral).pose, view, dt);
         if !self.jaw_locked {
             if let Some(jw) = self.b_jaw {
                 if jaw_deg.abs() > 0.05 {

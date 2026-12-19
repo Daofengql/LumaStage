@@ -15,7 +15,7 @@ Windows 桌面 3D 虚拟形象引擎。独立透明舞台可供 OBS 采集。摄
 
 **同一个 3D 角色可用摄像头做二维全身追踪，也可连接三维动捕设备。** 摄像头识别肩髋和四肢方向，角色的手脚在舞台画面里跟着动。换到「小轨 · 舞步 → 斜侧面」或右键拖动旋转镜头，动作方向仍以当前画面为准。灯光、遮挡、表情和自然摆动继续生效。
 
-普通摄像头不能可靠还原被挡住的动作、手脚伸向镜头的距离、沿骨轴的扭转、互相遮挡的手指和脚底接触。需要三维关节姿态时，通过本机桥接程序发送关节四元数。设备给出的三维动作在镜头转动时保持原有空间朝向。
+普通摄像头可以估计翻掌和被遮住的手臂姿势。手脚伸向镜头的距离、完全被挡住的动作、互相遮挡的手指和脚底接触仍然很难判断。需要三维关节姿态时，通过本机桥接程序发送关节四元数。设备给出的三维动作在镜头转动时保持原有空间朝向。
 
 ## 启动
 
@@ -81,7 +81,8 @@ OBS 建议在锁定后采集「LumaStage · 舞台」，按需要选择透明、
 
 - 「仅面部」只运行人脸模型。「上半身」默认启用独立的 Pose Landmarker Lite，共用同一个摄像头。近景由肩线识别倾斜，髋部可见时参考肩髋连线。转向由双肩深度估计。「全身」另外识别肘、腕、膝、踝和脚尖，脸部暂时离开画面时身体仍可独立驱动。预览显示识别到的动作，角色能做哪些动作由角色文件决定。
 - 「全身」下默认开启「手部追踪」。每只手识别 21 个关键点。双手在预览中按左右手分色，打开「追踪标记」后点「放大双手」查看细节。镜像只翻转预览，左右始终按你自己的左右手区分。关闭手部追踪可减少计算量，手臂、腿和面部仍可追踪。选择会自动保存在本机。
-- 「小轨 · 舞步」可跟随手腕转向、手指弯曲和张开。「星芽 · 动捕」只有手腕可转，「星芽 · 胸像」可预览手势。角色需要对应的[手部绑定](AVATAR.md#手腕和手指绑定)。拍全身时请让手和背景有清楚的明暗差，手掌过小、手指重叠或快速移动会影响准确性。手部追踪不参与眼镜第一视角。
+- 试着把手放到脸旁，再翻转手掌。「放大双手」会显示掌心、手背或手掌侧面朝向镜头。手臂被挡住时，只要脸和手还清晰可见，角色就能根据手相对眼睛的位置抬手。面部追踪中断时，程序会尝试从身体画面中定位双眼和耳朵。如果只能看到手肘或肩膀，就参考它们估算手臂位置。恢复追踪时手臂会平滑过渡。
+- 「小轨 · 舞步」可以翻掌、弯曲和张开手指。「星芽 · 动捕」能抬手和转动手腕，「星芽 · 胸像」可以预览手势。效果取决于角色的[手部绑定](AVATAR.md#手腕和手指绑定)和身材比例。手臂短的角色可能只够到脸颊。拍全身时请让手和背景有清楚的明暗差，手掌过小、手指重叠或快速移动会影响准确性。手部追踪不参与眼镜第一视角。
 - 髋部位移默认关闭。全身模式下点击「从当前位置开始跟随」，角色会按自身的肩髋距离跟随你在画面里左右、上下移动，每个方向最多移动两倍肩髋距离。点「固定位置」、切换范围或关闭采集可清除原点。误差受透视和距离影响。
 - 「身体动作来源」只影响当前角色。自动模式优先使用外接设备，500 毫秒断流后切回可用的摄像头。选择「关闭」仍能预览识别情况。如需减少计算量，可把摄像头范围设为「仅面部」。
 - 「面捕预览」打开独立窗口，显示肩线、手脚位置、调整后的头部和身体角度、表情变化和每秒帧数。「画面」「追踪标记」和「镜像」只影响预览。
@@ -169,10 +170,17 @@ python scripts/check_contracts.py --gpu target/contract-check
 
 在源码仓库运行 `node --test ui/tests/*.test.mjs` 可验证关键点转换、左右匹配、丢失恢复和后台任务启停。运行 `node ui/tests/hands-browser.mjs` 可测试构建后的开关显示和保存。后者需要 Playwright 的 Chromium Headless Shell，可通过 `HEADLESS_SHELL` 指定可执行文件路径。
 
-可选的 `node ui/tests/hands-browser.mjs target/hand-check` 使用该目录中的 [woman_hands.jpg](https://storage.googleapis.com/mediapipe-assets/woman_hands.jpg)、[pointing_up.jpg](https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg) 和 [fist.jpg](https://storage.googleapis.com/mediapipe-assets/fist.jpg) 验证离线识别、双手放大、追踪开关和故障恢复。同目录有 [male_full_height_hands.jpg](https://storage.googleapis.com/mediapipe-assets/male_full_height_hands.jpg) 时，还会在宽屏画面中同时检查四肢和双手。测试用本地图片合成视频帧，不访问真实摄像头，图片不随软件分发。
+可选的 `node ui/tests/hands-browser.mjs target/hand-check` 使用该目录中的 [woman_hands.jpg](https://storage.googleapis.com/mediapipe-assets/woman_hands.jpg)、[pointing_up.jpg](https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg) 和 [fist.jpg](https://storage.googleapis.com/mediapipe-assets/fist.jpg) 验证离线识别、掌心方向、手横在额前、关闭预览后重新识别、追踪开关和故障恢复。同目录有 [male_full_height_hands.jpg](https://storage.googleapis.com/mediapipe-assets/male_full_height_hands.jpg) 时，还会在宽屏画面中同时检查四肢和双手。测试用本地图片合成视频帧，不访问真实摄像头，图片不随软件分发。
 
 ### Windows 桌面回归测试
 
 源码中的 `node ui/tests/webview.mjs release/LumaStage.exe` 使用临时配置目录、Python 3.10+ 和 WebView2 运行第一视角、桌宠、切换角色、动作与保存失败重试测试。测试会在主屏短暂进入黑底全屏，并检查多种退出方式。先执行 `pnpm --dir ui install --frozen-lockfile`。请在交互式桌面运行。测试子进程设置 `LUMASTAGE_ISOLATED_INPUT=1`，由系统分配独立的本机端口。模拟动作只发给本次启动的实例，日常启动继续使用默认端口。
 
 提供第二个参数指向本地测试素材目录可追加三组测试，覆盖无动作角色、保存失败恢复、外设居中、上半身和全身追踪。需要 Python 3.10+。目录内的 `tilt-camera.y4m` 应包含清晰的单人正脸和同向倾斜至少 5° 的双肩，髋部不入镜。`full-camera.y4m` 应包含正面全身，至少六段四肢清晰可见。建议 640 × 480、30 fps、YUV420。测试只使用指定的虚拟视频，素材不随分发包提供。
+
+同目录放入由上述 `woman_hands.jpg` 生成的 `hand-camera.y4m`，可追加双掌朝向、手臂估算及后台追踪测试。单独运行这一组可用以下命令。
+
+```powershell
+ffmpeg -loop 1 -i target/hand-check/woman_hands.jpg -vf "scale=640:960,format=yuv420p" -r 30 -frames:v 12 target/hand-check/hand-camera.y4m
+node ui/tests/webview.mjs release/LumaStage.exe target/hand-check palmRecovery
+```

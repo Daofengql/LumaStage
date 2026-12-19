@@ -8,7 +8,7 @@ use crate::{
     skeleton::rigid_rotation,
     Skeleton, TrackingView,
 };
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -37,8 +37,14 @@ impl Side {
 #[serde(deny_unknown_fields)]
 pub struct HandPose {
     /// Projected wrist to middle knuckle. Omit when foreshortened.
-    #[serde(default, deserialize_with = "direction")]
+    #[serde(default, deserialize_with = "measured")]
     pub direction: Option<[f32; 2]>,
+    /// Camera frame rotation: +Y points to the middle knuckle, +Z out
+    /// through the palm. Independent of the rig and of pose.space.
+    #[serde(default, deserialize_with = "measured")]
+    pub palm: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "measured")]
+    pub target: Option<ArmTarget>,
     /// Flexion in radians. Thumb to little finger, proximal to distal.
     pub bend: [[f32; 3]; 5],
     /// Positive toward the index side of the palm.
@@ -46,21 +52,73 @@ pub struct HandPose {
     pub spread: [f32; 5],
 }
 
-// Only an omitted direction means "unmeasured". Reject explicit null input.
-fn direction<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[f32; 2]>, D::Error> {
-    <[f32; 2]>::deserialize(d).map(Some)
+// Reject explicit null input. An omitted observation is unmeasured.
+fn measured<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Anchor {
+    Face,
+    Shoulder,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArmTarget {
+    pub anchor: Anchor,
+    /// Face: palm center from the eye midpoint in face widths.
+    /// Shoulder: wrist from the upper arm root in arm lengths.
+    pub offset: [f32; 3],
+    /// Last observed shoulder-to-elbow direction in the image.
+    #[serde(default, deserialize_with = "measured")]
+    pub pole: Option<[f32; 2]>,
+}
+
+impl ArmTarget {
+    fn valid(&self) -> bool {
+        self.offset.iter().all(|v| v.abs() <= 2.)
+            && (0.0..=1.).contains(&self.offset[2])
+            && self.pole.is_none_or(valid_direction)
+    }
+}
+fn valid_direction(v: [f32; 2]) -> bool {
+    (1e-6..=100.).contains(&Vec2::from(v).length_squared())
 }
 
 impl HandPose {
     pub(crate) fn valid(&self) -> bool {
-        self.direction
-            .is_none_or(|v| (1e-6..=100.).contains(&Vec2::from(v).length_squared()))
+        self.direction.is_none_or(valid_direction)
+            && self
+                .palm
+                .is_none_or(|q| (0.0001..=100.).contains(&Quat::from_array(q).length_squared()))
+            && self.target.is_none_or(|target| target.valid())
             && self.bend.iter().flatten().all(|v| (0.0..=2.1).contains(v))
             && self.spread.iter().all(|v| v.abs() <= 0.6)
     }
     pub(crate) fn smooth_from(&mut self, old: &Self, alpha: f32) {
         if let (Some(a), Some(b)) = (old.direction, self.direction) {
             self.direction = Some(crate::body::smooth_direction(a, b, alpha));
+        }
+        if let (Some(a), Some(b)) = (old.palm, self.palm) {
+            self.palm = Some(
+                Quat::from_array(a)
+                    .normalize()
+                    .slerp(Quat::from_array(b).normalize(), alpha)
+                    .normalize()
+                    .to_array(),
+            );
+        }
+        if let (Some(a), Some(b)) = (old.target, &mut self.target) {
+            if a.anchor == b.anchor {
+                b.offset = Vec3::from(a.offset).lerp(b.offset.into(), alpha).to_array();
+                if let (Some(p), Some(q)) = (a.pole, b.pole) {
+                    b.pole = Some(crate::body::smooth_direction(p, q, alpha));
+                }
+            }
         }
         for (v, prev) in self
             .bend
@@ -131,6 +189,9 @@ pub(crate) struct HandRig {
     pub side: Side,
     pub digits: Vec<Digit>,
     axis: Vec3,
+    // Rotation from the exported wrist's basis to our anatomical frame.
+    basis_inverse: Option<Quat>,
+    pub center_length: f32,
 }
 
 impl HandRig {
@@ -185,17 +246,29 @@ impl HandRig {
                     .get(&ARM_ROLES[side as usize][2])
                     .map(|&id| (s.rest_pos(wrist) - s.rest_pos(id)) * 0.35)
             })?;
+        let center_length = axis.length() * 0.5;
         let axis = bind.inverse().transform_vector3(axis);
         axis.try_normalize()?;
         let mut hand = Self {
             wrist,
             side,
             axis,
+            center_length,
+            basis_inverse: None,
             digits: vec![],
         };
         let Some((along, palm, _)) = best else {
             return Some(hand);
         };
+        let y = axis.normalize();
+        let normal = bind.inverse().transform_vector3(palm);
+        if let Some(x) = y.cross(normal).try_normalize() {
+            hand.basis_inverse = Some(
+                Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y)))
+                    .normalize()
+                    .inverse(),
+            );
+        }
         let across = palm.cross(along) * sign;
         for (i, roles) in digits.into_iter().enumerate() {
             let Some(root) = roots[i] else { continue };
@@ -294,6 +367,24 @@ impl HandRig {
         Some(hand)
     }
 
+    pub fn has_palm(&self) -> bool {
+        self.basis_inverse.is_some()
+    }
+
+    pub fn drives_wrist(&self, data: &HandPose) -> bool {
+        data.direction.is_some() || data.palm.is_some()
+    }
+
+    pub fn palm_rotation(&self, data: &HandPose, view: &TrackingView, wrist: Vec3) -> Option<Quat> {
+        let basis = self.basis_inverse?;
+        let palm = view.palm_rotation(
+            wrist,
+            Quat::from_array(data.palm?).normalize(),
+            data.direction,
+        )?;
+        Some((palm * basis).normalize())
+    }
+
     /// Called at the wrist during parent-first traversal. Explicit device
     /// rotations for the wrist or any individual phalanx have priority.
     pub fn apply(&self, s: &mut Skeleton, pose: &Pose, view: &TrackingView) {
@@ -323,18 +414,52 @@ impl HandRig {
                 joint.rotate(s, bend - joint.rest_bend, fan);
             }
         }
-        if let Some(direction) = data
-            .direction
-            .filter(|_| !pose.joints.contains_key(&self.side.wrist()))
-        {
-            let vector = s.bones[self.wrist].world_mat.transform_vector3(self.axis);
-            if view.align_vector(s, self.wrist, vector, direction) {
-                // The wrist update already propagated the local finger changes.
-                return;
-            }
+        if !pose.joints.contains_key(&self.side.wrist()) && self.aim(s, data, view) {
+            return;
         }
         if !self.digits.is_empty() {
             s.update_subtree(self.wrist);
+        }
+    }
+
+    pub fn aim(&self, s: &mut Skeleton, data: &HandPose, view: &TrackingView) -> bool {
+        let p = s.world_pos(self.wrist);
+        if let Some(rotation) = self.palm_rotation(data, view, p) {
+            s.set_world_rot(self.wrist, rotation);
+            return true;
+        }
+        if !self.drives_wrist(data) {
+            return false;
+        }
+        // Aim from the carried bind pose on every pass. A second swing
+        // from a pre-IK wrist would accumulate roll on a simple glove.
+        let wrist = &s.bones[self.wrist];
+        let neutral = (s.world_rot(self.wrist) * wrist.local_rot.inverse() * wrist.rest_local_rot)
+            .normalize();
+        let vector = neutral * self.axis;
+        // A hand without a palm plane still has a longitudinal axis. Swing
+        // it toward the measured knuckles without inventing a twist.
+        if let Some(q) = data
+            .palm
+            .and_then(|q| view.palm_rotation(p, Quat::from_array(q).normalize(), data.direction))
+        {
+            let swing = Quat::from_rotation_arc(vector.normalize(), q * Vec3::Y);
+            let rotation = (swing * neutral).normalize();
+            if rotation.is_finite() {
+                s.set_world_rot(self.wrist, rotation);
+                return true;
+            }
+        }
+        let Some(direction) = data.direction else {
+            return false;
+        };
+        let previous = wrist.local_rot;
+        s.bones[self.wrist].local_rot = wrist.rest_local_rot;
+        if view.align_vector(s, self.wrist, vector, direction) {
+            true
+        } else {
+            s.bones[self.wrist].local_rot = previous;
+            false
         }
     }
 }

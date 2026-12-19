@@ -421,9 +421,22 @@ impl BodyRig {
         self.indices.contains_key(&role)
             && (pose.joints.contains_key(&role)
                 || pose.hands.iter().any(|(side, hand)| {
-                    role == side.wrist()
-                        && hand.direction.is_some()
-                        && self.hands[*side as usize].is_some()
+                    let i = *side as usize;
+                    let [_, upper, lower, wrist] = ARM_ROLES[i];
+                    if role == wrist {
+                        return self.hands[i]
+                            .as_ref()
+                            .is_some_and(|rig| rig.drives_wrist(hand));
+                    }
+                    (role == upper || role == lower)
+                        && self.arms[i].is_some()
+                        && hand.target.is_some_and(|t| {
+                            t.anchor == crate::hands::Anchor::Shoulder
+                                || self.indices.contains_key(&Joint::Head)
+                        })
+                        && ![upper, lower, wrist]
+                            .iter()
+                            .any(|j| pose.joints.contains_key(j))
                 })
                 || (pose.directions.contains_key(&role)
                     && role
