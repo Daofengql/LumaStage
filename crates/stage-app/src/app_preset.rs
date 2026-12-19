@@ -22,6 +22,8 @@ pub struct AppPreset {
     pub win_h: u32,
     pub physics_enabled: bool,
     pub idle_enabled: bool,
+    pub idle_motion: f32,
+    pub relax_hands: bool,
     pub cursor_follow: bool,
     pub active_expr_id: Option<String>,
     pub toggle_states: HashMap<String, bool>,
@@ -67,6 +69,8 @@ impl Default for AppPreset {
             win_h: 960,
             physics_enabled: true,
             idle_enabled: true,
+            idle_motion: 100.,
+            relax_hands: true,
             cursor_follow: true,
             active_expr_id: None,
             toggle_states: HashMap::new(),
@@ -217,6 +221,10 @@ mod tests {
         let mut p: AppPreset =
             serde_json::from_str(r#"{"cam_distance":2.0,"move_window_mode":true}"#).unwrap();
         assert_eq!(p.to_camera().fov_y_deg, 36.);
+        assert!(p.idle_enabled && p.relax_hands);
+        assert_eq!(p.idle_motion, 100.);
+        p.idle_motion = 65.;
+        p.relax_hands = false;
         let mut cam = p.to_camera();
         cam.fov_y_deg = 32.;
         p.orthographic = true;
@@ -227,5 +235,7 @@ mod tests {
         assert_eq!(loaded.to_camera().distance, 2.);
         assert!(loaded.to_camera().orthographic);
         assert_eq!(loaded.blink_rate, 8.);
+        assert_eq!(loaded.idle_motion, 65.);
+        assert!(loaded.idle_enabled && !loaded.relax_hands);
     }
 }

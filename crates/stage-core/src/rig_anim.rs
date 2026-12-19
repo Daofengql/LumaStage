@@ -122,13 +122,13 @@ pub struct RigAnimState {
     pub blink: Blink,
     pub active_expr_id: Option<String>,
     pub idle_enabled: bool,
+    idle: crate::idle::Idle,
     pub physics_enabled: bool,
     pub cursor_follow: bool,
+    pub jaw_locked: bool,
     pub cursor_ndc: (f32, f32),
     pub wind_strength: f32,
     pub mapping: RigMapping,
-    b_spine: Option<usize>,
-    b_chest: Option<usize>,
     b_neck: Option<usize>,
     b_head: Option<usize>,
     b_jaw: Option<usize>,
@@ -144,10 +144,16 @@ pub struct Capabilities {
     pub blink: bool,
     pub follow_cursor: bool,
     pub idle: bool,
+    pub idle_stance: bool,
+    pub idle_arms: bool,
+    pub relax_arms: bool,
+    pub idle_fingers: bool,
     pub face: bool,
     pub body: bool,
     pub lean: bool,
     pub arms: bool,
+    pub wrists: bool,
+    pub fingers: bool,
     pub legs: bool,
     pub position: bool,
     pub sway: bool,
@@ -173,9 +179,19 @@ impl RigAnimState {
             blink: self.can_blink(),
             follow_cursor: self.can_follow(),
             idle: self.can_idle(),
+            idle_stance: self.idle.stance(),
+            idle_arms: self.idle.arms(),
+            relax_arms: self.idle.relax_arms(),
+            idle_fingers: self.idle.fingers(),
             face,
             body: lean || !rig.indices.is_empty(),
             lean,
+            wrists: rig.hands.iter().any(Option::is_some),
+            fingers: rig
+                .hands
+                .iter()
+                .flatten()
+                .any(|hand| !hand.digits.is_empty()),
             arms: has(&[LeftUpperArm, LeftLowerArm, RightUpperArm, RightLowerArm]),
             legs: has(&[
                 LeftUpperLeg,
@@ -217,9 +233,22 @@ impl RigAnimState {
     }
     fn can_idle(&self) -> bool {
         self.can_blink()
+            || self.idle.stance()
+            || self.idle.arms()
             || self.can_turn()
             || self.b_tail1.is_some()
-            || (self.b_spine.is_some() || self.b_chest.is_some())
+            || self.idle.breathing()
+            || self.idle.fingers()
+    }
+    pub fn configure_idle(&mut self, motion_percent: f32, relax_hands: bool) {
+        self.idle.amount = motion_percent.clamp(0., 150.) * 0.01;
+        self.idle.relax = relax_hands;
+    }
+    pub fn has_idle_arms(&self) -> bool {
+        self.idle.arms()
+    }
+    pub fn has_idle_stance(&self) -> bool {
+        self.idle.stance()
     }
     pub fn torso_joints(&self) -> usize {
         self.torso.len()
@@ -230,6 +259,7 @@ impl RigAnimState {
         let body = BodyRig::resolve(&model.skeleton, &mapping)?;
         let actions = crate::actions::Player::new(model, &body, &manifest.actions);
         let s = &model.skeleton;
+        let torso = torso_bindings(s, &mapping)?;
         let find = |role| body.indices.get(&role).copied();
         Ok(Self {
             first_person: crate::first_person::FirstPersonRig::resolve(
@@ -244,11 +274,11 @@ impl RigAnimState {
             idle_enabled: true,
             physics_enabled: true,
             cursor_follow: true,
+            jaw_locked: manifest.is_jaw_locked(&HashMap::new()),
             cursor_ndc: (0.0, 0.0),
             wind_strength: 0.0,
-            torso: torso_bindings(s, &mapping)?,
-            b_spine: find(Joint::Spine),
-            b_chest: find(Joint::Chest),
+            idle: crate::idle::Idle::new(model, &body, &torso),
+            torso,
             b_neck: find(Joint::Neck),
             b_head: find(Joint::Head),
             b_jaw: find(Joint::Jaw),
@@ -272,6 +302,7 @@ impl RigAnimState {
         if !pose.is_head_tracked_3d() {
             return None;
         }
+        self.idle.reset();
         let sk = &mut model.skeleton;
         sk.reset_to_rest();
         sk.update_world_matrices();
@@ -294,8 +325,9 @@ impl RigAnimState {
         let input = face;
         let face = input.filter(|f| !f.body_only);
         self.time += dt;
+        // Idle uses cached bind frames. Rebuild world transforms only after
+        // the local pose is complete, before any sensor or action needs them.
         model.skeleton.reset_to_rest();
-        model.skeleton.update_world_matrices();
 
         let (mut head_yaw, mut head_pitch, mut head_roll) = (0.0_f32, 0.0_f32, 0.0_f32);
         let (mut gaze_x, mut gaze_y, mut jaw_deg) = (0.0_f32, 0.0_f32, 0.0_f32);
@@ -306,27 +338,18 @@ impl RigAnimState {
         self.morph_scratch.clear();
 
         if self.idle_enabled {
-            let breath = (self.time * 1.45).sin();
-            if let Some(sp) = self.b_spine {
-                let r = model.skeleton.bones[sp].rest_local_rot;
-                model.skeleton.bones[sp].local_rot =
-                    (Quat::from_rotation_x(breath * 0.012) * r).normalize();
-            }
-            if let Some(ch) = self.b_chest {
-                let r = model.skeleton.bones[ch].rest_local_rot;
-                model.skeleton.bones[ch].local_rot =
-                    (Quat::from_rotation_x(breath * 0.018) * r).normalize();
-            }
-            if let Some(tl) = self.b_tail1 {
-                let sway = (self.time * 0.95).sin() * 0.08;
-                model.skeleton.update_world_matrices();
-                let wr = model.skeleton.world_rot(tl);
-                model
-                    .skeleton
-                    .set_world_rot(tl, (Quat::from_rotation_y(sway) * wr).normalize());
-            }
+            self.idle.apply(
+                &mut model.skeleton,
+                &self.actions,
+                &self.body,
+                input,
+                self.time,
+                dt.max(0.),
+            );
             head_yaw += (self.time * 0.42).sin() * 0.035;
             head_pitch += (self.time * 0.65).sin() * 0.018;
+        } else {
+            self.idle.reset();
         }
 
         if let Some(f) = face {
@@ -337,7 +360,11 @@ impl RigAnimState {
             }
             gaze_x = f.gaze_x.clamp(-1.0, 1.0);
             gaze_y = f.gaze_y.clamp(-1.0, 1.0);
-            jaw_deg = f.jaw_open.clamp(0.0, 1.0) * self.mapping.jaw_max_deg;
+            jaw_deg = if self.jaw_locked {
+                0.0
+            } else {
+                f.jaw_open.clamp(0.0, 1.0) * self.mapping.jaw_max_deg
+            };
             if blink_input {
                 blink_l = f.eye_blink_l.clamp(0.0, 1.0);
                 blink_r = f.eye_blink_r.clamp(0.0, 1.0);
@@ -362,7 +389,13 @@ impl RigAnimState {
                 Blink => (blink_l + blink_r) * 0.5,
                 BlinkLeft => blink_l,
                 BlinkRight => blink_r,
-                JawOpen => f.jaw_open,
+                JawOpen => {
+                    if self.jaw_locked {
+                        0.0
+                    } else {
+                        f.jaw_open
+                    }
+                }
                 Smile => f.smile,
                 Snarl => f.snarl,
                 BrowUp => (brows[0] + brows[1]) * 0.5,
@@ -388,15 +421,37 @@ impl RigAnimState {
             for (name, weight) in &expr.morphs {
                 self.morph_scratch.insert(name.clone(), *weight);
             }
-            jaw_deg = expr.jaw_deg.unwrap_or(jaw_deg);
+            jaw_deg = if self.jaw_locked {
+                0.0
+            } else {
+                expr.jaw_deg.unwrap_or(jaw_deg)
+            };
         }
 
         model.skeleton.update_world_matrices();
 
         // Measure actual inheritance, including partial chains and separate head roots.
         let sk = &mut model.skeleton;
+        if let Some(tail) = self.b_tail1.filter(|_| self.idle_enabled) {
+            let free = 1. - self.actions.rotation_weight(sk, dt, |id| id == tail);
+            let sway = (self.time * 0.95).sin() * 0.08 * free;
+            sk.set_world_rot(
+                tail,
+                (Quat::from_rotation_y(sway) * sk.world_rot(tail)).normalize(),
+            );
+        }
         let head = self.b_head.or(self.b_neck);
-        let before = head.map(|id| sk.world_rot(id));
+        let before = head.map(|id| {
+            if head_input {
+                sk.bones[id]
+                    .rest_world_mat
+                    .to_scale_rotation_translation()
+                    .1
+                    .normalize()
+            } else {
+                sk.world_rot(id)
+            }
+        });
         if let Some(f) = input {
             self.body.apply_root(sk, &f.pose, view);
             let torso = view.roll(f.body_roll.clamp(-0.45, 0.45))
@@ -409,8 +464,12 @@ impl RigAnimState {
         // With no face signal keep the parent's motion. A tracked face has priority
         // over device head data, while independent expressions remain available.
         if let (Some(id), Some(base)) = (head, before.filter(|_| input.is_none() || head_input)) {
-            let target =
-                Quat::from_euler(glam::EulerRot::YXZ, head_yaw, -head_pitch, head_roll) * base;
+            let turn = Quat::from_euler(glam::EulerRot::YXZ, head_yaw, -head_pitch, head_roll);
+            let target = if head_input {
+                turn * base
+            } else {
+                self.body.facing * turn * self.body.facing.inverse() * base
+            };
             if let Some(neck) = self.b_neck.filter(|&n| sk.is_ancestor(n, id)) {
                 let correction = target * sk.world_rot(id).inverse();
                 sk.set_world_rot(
@@ -420,13 +479,15 @@ impl RigAnimState {
             }
             sk.set_world_rot(id, target.normalize());
         }
-        if let Some(jw) = self.b_jaw {
-            if jaw_deg.abs() > 0.05 {
-                let wr = model.skeleton.world_rot(jw);
-                model.skeleton.set_world_rot(
-                    jw,
-                    (Quat::from_rotation_x(jaw_deg.to_radians()) * wr).normalize(),
-                );
+        if !self.jaw_locked {
+            if let Some(jw) = self.b_jaw {
+                if jaw_deg.abs() > 0.05 {
+                    let wr = model.skeleton.world_rot(jw);
+                    model.skeleton.set_world_rot(
+                        jw,
+                        (Quat::from_rotation_x(jaw_deg.to_radians()) * wr).normalize(),
+                    );
+                }
             }
         }
         for eye in [self.b_eye_l, self.b_eye_r].into_iter().flatten() {
@@ -455,8 +516,25 @@ impl RigAnimState {
                 model.skeleton.update_world_matrices();
             }
         }
+        if self.idle_enabled && input.is_some() {
+            self.idle.remember_input(&model.skeleton);
+        }
         self.actions
             .tick(&mut model.skeleton, &mut self.morph_scratch, dt);
+        if self.jaw_locked {
+            for b in &self.mapping.face {
+                if b.channel == crate::avatar_manifest::Channel::JawOpen {
+                    self.morph_scratch.remove(&b.morph);
+                }
+            }
+            if let Some(jw) = self.b_jaw {
+                let rest = model.skeleton.bones[jw].rest_local_rot;
+                if model.skeleton.bones[jw].local_rot != rest {
+                    model.skeleton.bones[jw].local_rot = rest;
+                    model.skeleton.update_subtree(jw);
+                }
+            }
+        }
         model.apply_morphs(&self.morph_scratch);
         let wind = if self.wind_strength > 0.001 {
             Vec3::new(
@@ -721,5 +799,74 @@ mod tests {
             blink.configure(0., 160., 0.);
             assert!((0..fps * 10).all(|_| blink.tick(1. / fps as f32, true) == 0.));
         }
+    }
+    #[test]
+    fn toggle_locks_jaw_blocks_tracking_expressions_and_direct_inputs() {
+        use crate::avatar_manifest::{AvatarToggleDef, Channel, FaceBinding};
+        let mut model = LoadedModel {
+            textures: HashMap::new(),
+            materials: HashMap::new(),
+            images: HashMap::new(),
+            primitives: vec![],
+            skeleton: skeleton(&[("chin", None, true)]),
+            morph_name_to_idx: HashMap::from([("Jaw_Open".into(), 0)]),
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ONE,
+        };
+        let mut manifest = crate::AvatarManifest::default();
+        manifest.rig.humanoid.insert(Joint::Jaw, "chin".into());
+        manifest.rig.face.push(FaceBinding {
+            channel: Channel::JawOpen,
+            morph: "Jaw_Open".into(),
+            gain: 1.,
+        });
+        manifest.toggles.push(AvatarToggleDef {
+            id: "muzzle".into(),
+            label: "Muzzle".into(),
+            meshes: vec!["muzzle_mesh".into()],
+            default: true,
+            locks_jaw: true,
+        });
+        assert!(manifest.is_jaw_locked(&HashMap::new()));
+        assert!(!manifest.is_jaw_locked(&HashMap::from([("muzzle".into(), false)])));
+        let mut rig = RigAnimState::new(&model, &manifest).unwrap();
+        assert!(rig.jaw_locked);
+        let mut physics = PhysicsSystem::from_config(&model.skeleton, &Default::default());
+        let rest = model.skeleton.world_rot(0);
+        let mut frame = FaceFrame {
+            jaw_open: 1.0,
+            ..Default::default()
+        };
+        frame.morphs.insert("Jaw_Open".into(), 0.8);
+        frame
+            .bones
+            .insert("chin".into(), Quat::from_rotation_x(0.4).to_array());
+        let roar: AvatarExpressionDef = serde_json::from_value(
+            json!({"id":"roar","label":"Roar","jaw_deg":24.0,"morphs":{"Jaw_Open":0.9}}),
+        )
+        .unwrap();
+        rig.active_expr_id = Some("roar".into());
+        rig.update_pose(
+            &mut model,
+            &mut physics,
+            0.016,
+            Some(&frame),
+            std::slice::from_ref(&roar),
+            &TrackingView::default(),
+        );
+        assert!(model.skeleton.world_rot(0).dot(rest).abs() > 0.99999);
+        assert!(!rig.morph_scratch.contains_key("Jaw_Open"));
+
+        rig.jaw_locked = false;
+        rig.update_pose(
+            &mut model,
+            &mut physics,
+            0.016,
+            Some(&frame),
+            &[roar],
+            &TrackingView::default(),
+        );
+        assert!(model.skeleton.world_rot(0).dot(rest).abs() < 0.99);
+        assert!(rig.morph_scratch.get("Jaw_Open").copied().unwrap_or(0.) > 0.5);
     }
 }

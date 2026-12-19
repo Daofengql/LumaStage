@@ -521,6 +521,82 @@ mod tests {
     }
 
     #[test]
+    fn hand_snapshots_smooth_release_and_remain_out_of_first_person() {
+        use stage_core::hands::Side;
+        let mut input = ExternalInput::default();
+        let mut commands = vec![];
+        let packet = |amount: f32, dir: [f32; 2]| {
+            serde_json::to_vec(&serde_json::json!({"pose":{"hands":{"left":{
+                "direction":dir,"bend":vec![[amount;3];5],"spread":[0.,amount*0.4,0.,0.,0.]
+            }}}}))
+            .unwrap()
+        };
+        input.receive(&packet(0., [1., 0.]), "UDP", &mut commands);
+        let f = input.sample(0.016, 1.).unwrap();
+        assert!(f.body_only && !f.pose.is_empty());
+        assert_eq!(input.body.status()["hands"], 1);
+        input.receive(&packet(1., [0., 1.]), "UDP", &mut commands);
+        let f = input.sample(0.016, 1.).unwrap();
+        let hand = &f.pose.hands[&Side::Left];
+        let flex = hand.bend[1][1];
+        assert!(flex > 0. && flex < 1.);
+        assert!((hand.spread[1] - 0.4 * flex).abs() < 1e-5);
+        let [x, y] = hand.direction.unwrap();
+        assert!(x > 0. && y > 0. && (x * x + y * y - 1.).abs() < 1e-5);
+        let mut full = f.pose;
+        full.joints
+            .insert(stage_core::body::Joint::Head, [0., 0., 0., 1.]);
+        assert!(full.valid() && !full.is_head_tracked_3d());
+        input.body.device(
+            "TCP",
+            Some(BodyFrame {
+                pose: full.clone(),
+                ..Default::default()
+            }),
+            None,
+        );
+        assert!(input.body.first_person().is_none());
+        full.eye_center = Some([0., 1.7, 0.]);
+        assert!(!full.valid());
+        full.hands.clear();
+        assert!(full.is_head_tracked_3d());
+        input.receive(br#"{"pose":null}"#, "TCP", &mut commands);
+        input.receive(br#"{"pose":null}"#, "UDP", &mut commands);
+        assert!(input.sample(0.016, 1.).is_none());
+    }
+
+    #[test]
+    fn reject_malformed_hand_snapshots_with_no_partial_side_effects() {
+        use serde_json::json;
+        let bend = vec![[0.; 3]; 5];
+        let mut input = ExternalInput::default();
+        for hands in [
+            json!({}),
+            json!({"other":{"bend":bend}}),
+            json!({"left":{"bend":bend,"bad":0}}),
+            json!({"left":{"direction":[0,1]}}),
+            json!({"left":{"bend":bend,"direction":[0,0]}}),
+            json!({"left":{"bend":bend,"direction":null}}),
+            json!({"left":{"bend":bend,"direction":[1,0,1]}}),
+            json!({"left":{"bend":bend,"direction":[10,10]}}),
+            json!({"left":{"bend":bend,"spread":[0,0,0,0]}}),
+            json!({"left":{"bend":bend,"spread":[-0.61,0,0,0,0]}}),
+            json!({"right":{"bend":vec![[0.;3];4]}}),
+            json!({"right":{"bend":vec![[0.;2];5]}}),
+            json!({"right":{"bend":vec![[2.2;3];5]}}),
+            json!({"left":{"bend":bend},"right":{"bend":vec![[-0.1;3];5]}}),
+        ] {
+            let mut commands = vec![];
+            let packet = json!({"yaw":0.1,"control":{"action":"@nod"},"pose":{"hands":hands}});
+            input.receive(&serde_json::to_vec(&packet).unwrap(), "UDP", &mut commands);
+            assert!(
+                commands.is_empty() && input.sample(0.016, 1.).is_none(),
+                "{packet}"
+            );
+        }
+    }
+
+    #[test]
     fn bad_body_rejects_entire_envelope() {
         let mut input = ExternalInput::default();
         let mut out = vec![];

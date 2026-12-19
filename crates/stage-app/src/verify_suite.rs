@@ -288,8 +288,17 @@ pub fn run_verify_suite(out_dir: &Path, path: &Path) -> anyhow::Result<()> {
         );
     }
     let sim_us = tb.elapsed().as_micros() / 30;
+    let idle = verify_idle(
+        out_dir,
+        &mut renderer,
+        &mut rig,
+        &mut model,
+        &mut physics,
+        &cam_full,
+        &st,
+    )?;
     let eyes = verify_first_person(out_dir, &mut renderer, &mut rig, &mut model, &st)?;
-    let audit = serde_json::json!({"first_person":eyes,"hit_probes":probes,"id":manifest.id, "projections":projections,"kind":manifest.kind,
+    let audit = serde_json::json!({"idle":idle,"first_person":eyes,"hit_probes":probes,"id":manifest.id, "projections":projections,"kind":manifest.kind,
         "joints":rig.body.indices.len(), "segments":rig.body.segments(),"actions":rig.actions.clips.iter().map(|c| &c.id).collect::<Vec<_>>(),
         "torso_joints":rig.torso_joints(), "load_ms": load_ms, "cpu_step_us": sim_us, "primitives": model.primitives.len(), "physbones": n_pb, "colliders": n_col, "constraints": n_con });
     std::fs::write(
@@ -493,4 +502,61 @@ fn verify_first_person(
         "stage changed after leaving first person"
     );
     Ok(reports)
+}
+
+/// Exercise default idle after the static/projection probes, without changing
+/// the baseline captures. Measure final skinned joint transforms after physics.
+fn verify_idle(
+    out: &Path,
+    renderer: &mut Renderer,
+    rig: &mut RigAnimState,
+    model: &mut stage_core::LoadedModel,
+    physics: &mut PhysicsSystem,
+    camera: &CameraState,
+    lights: &LightSettings,
+) -> anyhow::Result<serde_json::Value> {
+    use stage_core::body::Joint::*;
+    if !rig.has_idle_stance() && !rig.has_idle_arms() {
+        return Ok(serde_json::Value::Null);
+    }
+    rig.idle_enabled = true;
+    rig.time = 0.;
+    let view = camera.tracking_view(renderer.output_size);
+    let mut frames = Vec::new();
+    let mut drift = 0f32;
+    let mut elapsed = std::time::Duration::ZERO;
+    for frame in 1..=360 {
+        let start = std::time::Instant::now();
+        rig.update_pose(model, physics, 1. / 60., None, &[], &view);
+        elapsed += start.elapsed();
+        let sk = &model.skeleton;
+        if rig.has_idle_stance() {
+            for j in [LeftFoot, RightFoot, LeftToes, RightToes] {
+                if let Some(&id) = rig.body.indices.get(&j) {
+                    let delta = sk.world_pos(id) - sk.bones[id].rest_world_mat.w_axis.truncate();
+                    anyhow::ensure!(delta.is_finite(), "invalid foot position");
+                    drift = drift.max(delta.length());
+                }
+            }
+        }
+        let filename = match frame {
+            90 => "17_idle_a.png",
+            225 => "18_idle_mid.png",
+            345 => "19_idle_b.png",
+            _ => continue,
+        };
+        let mut points = std::collections::BTreeMap::new();
+        for (&j, &id) in &rig.body.indices {
+            points.insert(j, sk.world_pos(id).to_array());
+        }
+        renderer.upload_dirty_morphs(model);
+        renderer.render_to_png(&out.join(filename), model, camera, lights)?;
+        frames.push(
+            serde_json::json!({"image":filename,"time_s":frame as f32/60., "positions_m":points}),
+        );
+    }
+    Ok(
+        serde_json::json!({"frames":frames,"max_foot_drift_m":rig.has_idle_stance().then_some(drift),
+        "cpu_step_us":elapsed.as_micros()/360}),
+    )
 }

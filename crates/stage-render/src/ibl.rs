@@ -65,7 +65,7 @@ fn sample_studio_env(d: Vec3) -> Vec3 {
     let kdot = d.dot(key_dir).max(0.0);
     c += Vec3::new(1.0, 0.94, 0.85) * (kdot.powf(28.0) * 5.2 + kdot.powf(6.0) * 0.75);
 
-    // Secondary softbox right (keeps gold relief & shanwen armor gleaming)
+    // Secondary softbox on the right
     let right_dir = Vec3::new(0.72, 0.36, 0.59).normalize();
     let rdot = d.dot(right_dir).max(0.0);
     c += Vec3::new(0.78, 0.88, 1.0) * (rdot.powf(18.0) * 2.8 + rdot.powf(4.0) * 0.42);
@@ -75,12 +75,12 @@ fn sample_studio_env(d: Vec3) -> Vec3 {
     let tdot = d.dot(top_dir).max(0.0);
     c += Vec3::new(0.95, 0.96, 1.0) * (tdot.powf(14.0) * 2.1);
 
-    // Back-right cool rim strip (separates dark cape/mane silhouette cleanly)
+    // Back-right cool rim strip
     let rim_dir = Vec3::new(0.45, 0.30, -0.84).normalize();
     let bdot = d.dot(rim_dir).max(0.0);
     c += Vec3::new(0.65, 0.82, 1.0) * (bdot.powf(24.0) * 3.4);
 
-    // Subtle warm bounce from lower-front so belly armor & chin never crush black
+    // Warm bounce from below to soften shadows
     let bounce_dir = Vec3::new(-0.2, -0.6, 0.77).normalize();
     let fdot = d.dot(bounce_dir).max(0.0);
     c += Vec3::new(0.90, 0.72, 0.52) * (fdot.powf(5.0) * 0.32);

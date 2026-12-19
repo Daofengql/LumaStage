@@ -64,6 +64,16 @@ impl Skeleton {
         }
     }
 
+    pub(crate) fn rest_pos(&self, idx: usize) -> Vec3 {
+        self.bones[idx].rest_world_mat.w_axis.truncate()
+    }
+
+    pub(crate) fn rest_parent(&self, idx: usize) -> Mat4 {
+        self.bones[idx]
+            .parent
+            .map_or(Mat4::IDENTITY, |p| self.bones[p].rest_world_mat)
+    }
+
     pub fn world_pos(&self, idx: usize) -> Vec3 {
         self.bones[idx].world_mat.transform_point3(Vec3::ZERO)
     }
@@ -112,4 +122,51 @@ impl Skeleton {
             *slot = Mat4::IDENTITY;
         }
     }
+}
+
+/// A rotation expressed in a parent frame is only length preserving if that
+/// frame is orthogonal and uniformly scaled. Equal axis lengths alone can
+/// hide shear from rotated helpers beneath a non-uniform scale.
+pub(crate) fn rigid_rotation(m: Mat4) -> Option<Quat> {
+    let [x, y, z] = [m.x_axis, m.y_axis, m.z_axis].map(|axis| axis.truncate());
+    let scale = x.length().max(y.length()).max(z.length());
+    if !m.is_finite() || !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let [x, y, z] = [x, y, z].map(|v| v / scale);
+    if [x, y, z].iter().any(|v| v.length_squared() < 0.9998)
+        || x.dot(y).abs() > 1e-4
+        || !x.cross(y).abs_diff_eq(z, 3e-4)
+    {
+        return None;
+    }
+    Some(Quat::from_mat3(&glam::Mat3::from_cols(x, y, z)).normalize())
+}
+
+// Unlike a thresholded shortest-arc approximation, preserve tiny movements
+// close to parallel. Callers split antipodal turns into two unambiguous arcs.
+pub(crate) fn swing_arc(from: Vec3, to: Vec3) -> Quat {
+    let cross = from.cross(to);
+    Quat::from_xyzw(
+        cross.x,
+        cross.y,
+        cross.z,
+        (from + to).length_squared() * 0.5,
+    )
+    .normalize()
+}
+
+/// Two-link solution for devices with just a wrist/ankle tracker. Prefer the
+/// captured elbow/knee plane. The anatomical fallback handles straight chains.
+pub(crate) fn bend(start: Vec3, end: Vec3, pole: Vec3, fallback: Vec3, a: f32, b: f32) -> Vec3 {
+    let delta = end - start;
+    let axis = delta.normalize_or(Vec3::NEG_Y);
+    let d = delta.length().max(1e-5);
+    let along = ((a * a - b * b + d * d) / (2. * d)).clamp(-a, a);
+    let reject = |v: Vec3| v - axis * v.dot(axis);
+    let pole = reject(pole)
+        .try_normalize()
+        .or_else(|| reject(fallback).try_normalize())
+        .unwrap_or_else(|| axis.any_orthonormal_vector());
+    start + axis * along + pole * (a * a - along * along).max(0.).sqrt()
 }

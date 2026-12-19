@@ -5,9 +5,10 @@ import { state, set } from '../useBridge'
 import { cameraActive, cameraError, cameraStatus, centerHead, deviceId, cameraOptions,
   refreshDevices, selectCamera, currentDevice, deviceNotice, deviceError, centerNotice, bodyMode,
   centerWarning, centerSaveFailed, saveCenter, deviceSaveFailed, saveChoices,
-  bodyStatus, setBody, centerHips, hipOrigin, currentHip, openPreview } from '../faceCamera'
+  bodyStatus, setBody, handTracking, handStatus, setHandTracking, centerHips, hipOrigin, currentHip, openPreview } from '../faceCamera'
 import Picker from './Picker.vue'
 import Dial from './Dial.vue'
+import Switch from './Switch.vue'
 
 const sources=[['auto','自动'],['camera','摄像头'],['device','外接设备'],['off','关闭']] as const
 const ranges=[['off','仅面部'],['torso','上半身'],['full','全身']] as const
@@ -67,6 +68,16 @@ async function license() {
     </div>
   </div>
   <small class="indent">{{hint}}</small>
+  <template v-if="bodyMode==='full'">
+    <Switch label="手部追踪" :value="handTracking" @change="setHandTracking"
+      :hint="handTracking ? (handStatus || '识别手腕和手指动作，可在面捕预览中放大查看。') : '关闭后仍可追踪手臂，能减少电脑负担。'"/>
+    <small v-if="handTracking && state.preset && (!usesCamera || deviceLive)">
+      {{deviceLive || source==='device'?'使用外接设备时，摄像头识别的手势只在预览里显示。':'身体动作已关闭，手势只在预览里显示。'}}
+    </small>
+    <small v-else-if="handTracking && state.avatar && !state.avatar.capabilities.fingers">
+      {{state.avatar.capabilities.wrists?'这个角色可以转动手腕，手指保持原来的姿势。':'这个角色无法跟随手部动作，仍可在预览中查看。'}}
+    </small>
+  </template>
   <div v-if="bodyMode==='full' && usesCamera && canMove" class="row move">
     <span>位置跟随</span>
     <div class="wrap">
@@ -108,7 +119,7 @@ async function license() {
     <small v-if="source==='auto'">优先使用外接设备。断开后自动切回摄像头。</small>
     <small v-else-if="source==='device'">摄像头可以同时追踪面部。</small>
     <small v-else-if="source==='off'">角色的身体不会跟随你的动作。</small>
-    <small v-if="usesCamera && bodyMode==='full' && !state.avatar.capabilities.arms && !state.avatar.capabilities.legs">这个角色无法跟随手脚动作。</small>
+    <small v-if="usesCamera && bodyMode==='full' && !state.avatar.capabilities.arms && !state.avatar.capabilities.legs">这个角色无法跟随手臂和腿部动作。</small>
     <small v-else-if="usesCamera && bodyMode==='full' && !state.avatar.capabilities.legs">这个角色无法跟随腿部动作。</small>
     <small v-else-if="usesCamera && bodyMode==='full' && !state.avatar.capabilities.arms">这个角色无法跟随手臂动作。</small>
     <small v-if="usesCamera && bodyMode!=='off' && !state.avatar.capabilities.lean">这个角色无法跟随身体侧倾。</small>

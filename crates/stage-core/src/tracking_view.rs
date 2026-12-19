@@ -1,6 +1,6 @@
 //! Retarget screen measurements onto a 3D skeleton using the actual output view.
 //! Coordinates are in square pixels, +X right and +Y up. No dependency on wgpu.
-use crate::Skeleton;
+use crate::{skeleton::swing_arc, Skeleton};
 use glam::{Mat4, Quat, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug)]
@@ -49,9 +49,19 @@ impl TrackingView {
     /// D provided both ends are in front of the near plane. Preserve the existing
     /// component along that ray, including depth inherited from earlier joints.
     pub(crate) fn align(&self, sk: &mut Skeleton, id: usize, tip: usize, dir: [f32; 2]) {
+        self.align_vector(sk, id, sk.world_pos(tip) - sk.world_pos(id), dir);
+    }
+
+    pub(crate) fn align_vector(
+        &self,
+        sk: &mut Skeleton,
+        id: usize,
+        vector: Vec3,
+        dir: [f32; 2],
+    ) -> bool {
         let p = sk.world_pos(id);
         if !self.in_front(p) || !Vec2::from_array(dir).is_finite() {
-            return;
+            return false;
         }
         // Solve in the parent's coordinates. Using the entire linear transform
         // also handles scaled parents and intermediate unmapped helpers.
@@ -59,19 +69,19 @@ impl TrackingView {
             .parent
             .map_or(Mat4::IDENTITY, |i| sk.bones[i].world_mat);
         let inverse = parent.inverse();
-        let v = inverse.transform_vector3(sk.world_pos(tip) - p);
+        let v = inverse.transform_vector3(vector);
         let Some(current) = v.try_normalize() else {
-            return;
+            return false;
         };
         let Some(ray) = inverse
             .transform_vector3(self.eye.map_or(self.back, |eye| eye - p))
             .try_normalize()
         else {
-            return;
+            return false;
         };
         let plane = inverse.transform_vector3(self.offset(dir));
         let Some(tangent) = (plane - ray * plane.dot(ray)).try_normalize() else {
-            return;
+            return false;
         };
         // A segment pointing straight at the camera has an undefined azimuth.
         // Keep a visible transverse component without stretching the skeleton.
@@ -81,7 +91,7 @@ impl TrackingView {
         if !self.in_front(p + parent.transform_vector3(target * v.length())) {
             // Equal camera depth is always safe for a visible pivot.
             let Some(flat) = plane.try_normalize() else {
-                return;
+                return false;
             };
             target = flat;
         }
@@ -103,21 +113,10 @@ impl TrackingView {
         if local.is_finite() {
             sk.bones[id].local_rot = local;
             sk.update_subtree(id);
+            return true;
         }
+        false
     }
-}
-
-// Unlike a thresholded shortest-arc approximation, preserve tiny movements
-// close to parallel. Callers split antipodal turns into two unambiguous arcs.
-fn swing_arc(from: Vec3, to: Vec3) -> Quat {
-    let cross = from.cross(to);
-    Quat::from_xyzw(
-        cross.x,
-        cross.y,
-        cross.z,
-        (from + to).length_squared() * 0.5,
-    )
-    .normalize()
 }
 
 #[cfg(test)]

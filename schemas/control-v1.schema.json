@@ -109,12 +109,38 @@
       "type": "array", "minItems": 3, "maxItems": 3,
       "items": {"type": "number", "minimum": -100, "maximum": 100}
     },
+    "hand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bend"],
+      "properties": {
+        "direction": {
+          "description": "Wrist to middle knuckle in square pixels, +X right and +Y up. Runtime checks squared length in [0.000001,100].",
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"type": "number", "minimum": -10, "maximum": 10},
+          "not": {"const": [0, 0]}
+        },
+        "bend": {
+          "description": "Radians of flexion, thumb through little finger, each from proximal to distal.",
+          "type": "array", "minItems": 5, "maxItems": 5,
+          "items": {
+            "type": "array", "minItems": 3, "maxItems": 3,
+            "items": {"type": "number", "minimum": 0, "maximum": 2.1}
+          }
+        },
+        "spread": {
+          "description": "Finger spread in radians, positive toward the index side. Thumb entry reserved.",
+          "type": "array", "minItems": 5, "maxItems": 5,
+          "items": {"type": "number", "minimum": -0.6, "maximum": 0.6}
+        }
+      }
+    },
     "pose": {
       "type": "object",
       "if": {"anyOf": [{"required": ["eye_center"]}, {"required": ["positions"], "properties": {"positions": {"minProperties": 1}}}]},
       "then": {
         "required": ["joints"],
-        "properties": {"joints": {"required": ["head"]}, "directions": {"maxProperties": 0}},
+        "properties": {"joints": {"required": ["head"]}, "directions": {"maxProperties": 0}, "hands": {"maxProperties": 0}},
         "not": {"required": ["screen_root"]}
       },
       "additionalProperties": false,
@@ -137,6 +163,12 @@
           "additionalProperties": {"$ref": "#/$defs/point"}
         },
         "eye_center": {"$ref": "#/$defs/point"},
+        "hands": {
+          "description": "Anatomical sides, independent of mirrored preview.",
+          "type": "object",
+          "propertyNames": {"enum": ["left", "right"]},
+          "additionalProperties": {"$ref": "#/$defs/hand"}
+        },
         "directions": {
           "description": "Desired segment directions in the rendered image, in square pixels, +X right, +Y up.",
           "type": "object",
@@ -183,6 +215,7 @@
         {"required": ["screen_root"]},
         {"required": ["root"]},
         {"required": ["joints"], "properties": {"joints": {"minProperties": 1}}},
+        {"required": ["hands"], "properties": {"hands": {"minProperties": 1}}},
         {"required": ["directions"], "properties": {"directions": {"minProperties": 1}}}
       ]
     },

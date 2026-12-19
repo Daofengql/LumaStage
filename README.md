@@ -8,13 +8,14 @@ Windows 桌面 3D 虚拟形象引擎。独立透明舞台可供 OBS 采集。摄
 |---|---|---|
 | 3D 胸像直播 | 星芽 · 胸像 | 在「舞台」选择「胸像」，到「追踪设置」选「上半身」。开启右上角的面捕，让脸和双肩入镜，点「校准设置 → 开始校准」 |
 | 摄像头全身 | 小轨 · 舞步、星芽 · 动捕 | 在「舞台」选「全身」，再到「追踪设置」选「全身」并开启面捕。让手脚都入镜。需要随人移动时点「从当前位置开始跟随」 |
+| 摄像头手势 | 小轨 · 舞步 | 开启「追踪设置 → 全身 → 手部追踪」。在「面捕预览」里点「放大双手」，试试握拳、伸出食指和张开五指 |
 | 外接设备 | 星芽 · 动捕 | 在「追踪设置 → 身体动作来源」选「自动」或「外接设备」。可同时开启面捕。自制设备见[接入说明](CONTROL.md) |
 | 眼镜第一视角 | 小轨 · 舞步、星芽 · 动捕 | 连接 3D 动捕设备，在「第一视角」校准身体和眼镜，选择屏幕后全屏进入。按 Esc 或单击右键返回 |
 | 日常桌宠 | 三个示例均可 | 「舞台 → 桌宠」或右键托盘切换。左键拖动、轻点播放动作。按 Esc 或从托盘返回直播舞台 |
 
 **同一个 3D 角色可用摄像头做二维全身追踪，也可连接三维动捕设备。** 摄像头识别肩髋和四肢方向，角色的手脚在舞台画面里跟着动。换到「小轨 · 舞步 → 斜侧面」或右键拖动旋转镜头，动作方向仍以当前画面为准。灯光、遮挡、表情和自然摆动继续生效。
 
-普通摄像头不能可靠还原被挡住的动作、手脚伸向镜头的距离、沿骨轴的扭转、手指细节和脚底接触。需要三维关节姿态时，通过本机桥接程序发送关节四元数。设备给出的三维动作在镜头转动时保持原有空间朝向。
+普通摄像头不能可靠还原被挡住的动作、手脚伸向镜头的距离、沿骨轴的扭转、互相遮挡的手指和脚底接触。需要三维关节姿态时，通过本机桥接程序发送关节四元数。设备给出的三维动作在镜头转动时保持原有空间朝向。
 
 ## 启动
 
@@ -66,11 +67,21 @@ OBS 建议在锁定后采集「LumaStage · 舞台」，按需要选择透明、
 
 「表情与动作」按角色能力提供点头、歪头、挥手和资源包自定义动作。点击播放一次，随时可停止。在「舞台 → 桌宠」选择小、中、大，点「自定义大小」可以输入宽高。桌宠使用独立的位置、大小和镜头，默认 300 × 400 px、透明置顶、空白处穿透。切回直播会恢复原舞台的构图、位置、大小、背景和锁定状态。桌宠不会自动开摄像头，已经开启的追踪会继续。待机打开且没有跟踪和拖动时，按包内列表轮流播放小动作。
 
+### 自然站姿和手势
+
+打开「表情与动作 → 自动动作 → 待机动画」。全身角色会缓慢左右换重心，膝盖随之屈伸，双脚留在原地。只开面捕时，身体仍然会动。开启身体追踪后，追踪到的部位跟随你，松开后再回到待机。第一视角不播放待机动画。
+
+- **身体摆幅**默认 100%，可以在 0–150% 之间调整。调到 0% 时停止重心移动和摆臂，保留呼吸、眨眼和放松手势。只有手臂可动时显示「手臂摆幅」。
+- **放松手势**默认开启。只有手指能放松的角色会显示「放松手指」。手臂自然下垂，手肘微弯，手腕随身体轻摆。有手指的角色还可以自然曲指，挥手时展开。想保留角色原有的手势，可以单独关掉这一项。
+- 设置按角色保存。不具备相应动作的角色会隐藏对应选项。「自然摆动」中的头发、尾巴等物理效果可以独立调整。
+
 ## 摄像头面捕与身体追踪
 
 点击控制台右上角的「面捕」开关，首次使用需允许摄像头访问。默认使用系统摄像头，单人追踪，每秒最多 30 帧。授权后在「追踪设置 → 摄像头」选择设备或刷新列表。运行中更换会重新连接，设备不可用时请手动重选。设备和追踪范围会在本机记住。正对镜头时点击「校准当前朝向」让角色朝向正前方。面捕驱动头部、眼球、眨眼、下颌和部分表情，效果取决于模型绑定。
 
 - 「仅面部」只运行人脸模型。「上半身」默认启用独立的 Pose Landmarker Lite，共用同一个摄像头。近景由肩线识别倾斜，髋部可见时参考肩髋连线。转向由双肩深度估计。「全身」另外识别肘、腕、膝、踝和脚尖，脸部暂时离开画面时身体仍可独立驱动。预览显示识别到的动作，角色能做哪些动作由角色文件决定。
+- 「全身」下默认开启「手部追踪」。每只手识别 21 个关键点。双手在预览中按左右手分色，打开「追踪标记」后点「放大双手」查看细节。镜像只翻转预览，左右始终按你自己的左右手区分。关闭手部追踪可减少计算量，手臂、腿和面部仍可追踪。选择会自动保存在本机。
+- 「小轨 · 舞步」可跟随手腕转向、手指弯曲和张开。「星芽 · 动捕」只有手腕可转，「星芽 · 胸像」可预览手势。角色需要对应的[手部绑定](AVATAR.md#手腕和手指绑定)。拍全身时请让手和背景有清楚的明暗差，手掌过小、手指重叠或快速移动会影响准确性。手部追踪不参与眼镜第一视角。
 - 髋部位移默认关闭。全身模式下点击「从当前位置开始跟随」，角色会按自身的肩髋距离跟随你在画面里左右、上下移动，每个方向最多移动两倍肩髋距离。点「固定位置」、切换范围或关闭采集可清除原点。误差受透视和距离影响。
 - 「身体动作来源」只影响当前角色。自动模式优先使用外接设备，500 毫秒断流后切回可用的摄像头。选择「关闭」仍能预览识别情况。如需减少计算量，可把摄像头范围设为「仅面部」。
 - 「面捕预览」打开独立窗口，显示肩线、手脚位置、调整后的头部和身体角度、表情变化和每秒帧数。「画面」「追踪标记」和「镜像」只影响预览。
@@ -80,7 +91,7 @@ OBS 建议在锁定后采集「LumaStage · 舞台」，按需要选择透明、
 - 关闭预览或将控制台关闭到托盘会继续采集。控制台和托盘右键菜单共用同一个「启用面捕」开关，关闭开关或退出程序即可停止。开关不会写入模型预设，每次启动默认关闭。
 - 推理在本机运行，不录音、不保存视频。模型和运行库已嵌入 EXE，使用新版 WebView2、WebGL 2 和 Windows 摄像头权限。外部控制与面捕的优先级见 [控制协议](CONTROL.md)。
 
-使用 [MediaPipe Tasks Vision](https://github.com/google-ai-edge/mediapipe) 1.4.0、[Face Landmarker 模型](https://huggingface.co/litert-community/MediaPipe-FaceLandmarker/tree/cfb66f449dc5cb9f8dada3d52174d4cdae1c9ef1) 和 [Pose Landmarker Lite 模型](https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task)。[姿态识别说明](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker)介绍了 33 个关键点。MediaPipe 代码采用 Apache 2.0 许可。许可和第三方声明见「追踪设置 → 第三方许可声明」及 [LICENSE](ui/public/mediapipe/LICENSE.txt)、[NOTICE](ui/public/mediapipe/NOTICE.txt)。更新前端依赖后请一并提交构建同步的 ui/public/mediapipe 文件及 ui/dist/index.html。
+使用 [MediaPipe Tasks Vision](https://github.com/google-ai-edge/mediapipe) 1.4.0、[Face Landmarker 模型](https://huggingface.co/litert-community/MediaPipe-FaceLandmarker/tree/cfb66f449dc5cb9f8dada3d52174d4cdae1c9ef1)、[Pose Landmarker Lite 模型](https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task) 和 [Hand Landmarker 模型](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task)。[手部识别说明](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker)介绍了手腕与五指的 21 个关键点。[姿态识别说明](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker)介绍了 33 个关键点。MediaPipe 代码采用 Apache 2.0 许可。许可和第三方声明见「追踪设置 → 第三方许可声明」及 [LICENSE](ui/public/mediapipe/LICENSE.txt)、[NOTICE](ui/public/mediapipe/NOTICE.txt)。更新前端依赖后请一并提交构建同步的 ui/public/mediapipe 文件及 ui/dist/index.html。
 
 ## 镜头与眨眼
 
@@ -153,6 +164,12 @@ python scripts/check_contracts.py --gpu target/contract-check
 ```
 
 每种场景预热 80 帧并测量 240 帧。报告包含编码耗时、整批平均帧耗时和设备支持的 GPU 时间戳，单位均为微秒。场景覆盖竖屏、1080p 动作、无辉光、静止和宽屏。支持第一视角的角色还会测试举手时的近距离画面。使用同一台机器、同一个角色包交替测试。离屏计时不含屏幕同步、传感器和眼镜显示延迟，不能直接换算为佩戴时的帧率。
+
+### 无窗口手部追踪测试
+
+在源码仓库运行 `node --test ui/tests/*.test.mjs` 可验证关键点转换、左右匹配、丢失恢复和后台任务启停。运行 `node ui/tests/hands-browser.mjs` 可测试构建后的开关显示和保存。后者需要 Playwright 的 Chromium Headless Shell，可通过 `HEADLESS_SHELL` 指定可执行文件路径。
+
+可选的 `node ui/tests/hands-browser.mjs target/hand-check` 使用该目录中的 [woman_hands.jpg](https://storage.googleapis.com/mediapipe-assets/woman_hands.jpg)、[pointing_up.jpg](https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg) 和 [fist.jpg](https://storage.googleapis.com/mediapipe-assets/fist.jpg) 验证离线识别、双手放大、追踪开关和故障恢复。同目录有 [male_full_height_hands.jpg](https://storage.googleapis.com/mediapipe-assets/male_full_height_hands.jpg) 时，还会在宽屏画面中同时检查四肢和双手。测试用本地图片合成视频帧，不访问真实摄像头，图片不随软件分发。
 
 ### Windows 桌面回归测试
 

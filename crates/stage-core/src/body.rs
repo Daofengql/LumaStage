@@ -1,5 +1,9 @@
 //! Canonical, anatomical roles. No model names or capture SDK conventions belong here.
-use crate::{RigMapping, Skeleton, TrackingView};
+use crate::{
+    hands::{HandPose, HandRig, Side},
+    skeleton::rigid_rotation,
+    RigMapping, Skeleton, TrackingView,
+};
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -169,10 +173,19 @@ pub struct Pose {
     pub eye_center: Option<[f32; 3]>,
     /// Desired projected segment directions in X-right, Y-up coordinates.
     pub directions: BTreeMap<Joint, [f32; 2]>,
+    pub hands: BTreeMap<Side, HandPose>,
     /// Offset from bind position of hips, in model world units (meters).
     pub root: Option<[f32; 3]>,
     /// Camera right/up displacement in units of the avatar's rest torso length.
     pub screen_root: Option<[f32; 2]>,
+}
+
+pub(crate) fn smooth_direction(old: [f32; 2], next: [f32; 2], alpha: f32) -> [f32; 2] {
+    let a = Vec2::from_array(old).normalize();
+    let b = Vec2::from_array(next).normalize();
+    Vec2::from_angle(a.perp_dot(b).atan2(a.dot(b)) * alpha)
+        .rotate(a)
+        .to_array()
 }
 
 impl Pose {
@@ -181,13 +194,16 @@ impl Pose {
             && self.screen_root.is_none()
             && self.directions.is_empty()
             && self.joints.is_empty()
+            && self.hands.is_empty()
     }
     pub fn valid(&self) -> bool {
         let metric = self.eye_center.is_some() || !self.positions.is_empty();
         (!metric
             || (self.joints.contains_key(&Joint::Head)
                 && self.screen_root.is_none()
-                && self.directions.is_empty()))
+                && self.directions.is_empty()
+                && self.hands.is_empty()))
+            && self.hands.values().all(HandPose::valid)
             && self
                 .positions
                 .values()
@@ -223,11 +239,12 @@ impl Pose {
         }
         for (k, v) in &mut self.directions {
             if let Some(old) = last.directions.get(k) {
-                let a = Vec2::from_array(*old).normalize();
-                let b = Vec2::from_array(*v).normalize();
-                *v = Vec2::from_angle(a.perp_dot(b).atan2(a.dot(b)) * alpha)
-                    .rotate(a)
-                    .to_array();
+                *v = smooth_direction(*old, *v, alpha);
+            }
+        }
+        for (side, hand) in &mut self.hands {
+            if let Some(old) = last.hands.get(side) {
+                hand.smooth_from(old, alpha);
             }
         }
         if let (Some(a), Some(b)) = (last.screen_root, self.screen_root) {
@@ -239,11 +256,84 @@ impl Pose {
     }
 }
 
+/// Idle and built-in actions must agree on the usable arm and its handedness.
+/// Unmapped helpers between semantic joints are included in the bind transforms.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArmChain {
+    pub shoulder: Option<usize>,
+    pub upper: usize,
+    pub lower: usize,
+    pub hand: usize,
+    pub sign: f32,
+}
+
+pub(crate) const ARM_ROLES: [[Joint; 4]; 2] = {
+    use Joint::*;
+    [
+        [LeftShoulder, LeftUpperArm, LeftLowerArm, LeftHand],
+        [RightShoulder, RightUpperArm, RightLowerArm, RightHand],
+    ]
+};
+
+impl ArmChain {
+    fn resolve(s: &Skeleton, indices: &BTreeMap<Joint, usize>, side: usize) -> Option<Self> {
+        let [shoulder, Some(upper), Some(lower), Some(hand)] =
+            ARM_ROLES[side].map(|r| indices.get(&r).copied())
+        else {
+            return None;
+        };
+        // BodyRig already validated the ancestry and non-zero link lengths.
+        for id in [upper, lower, hand] {
+            rigid_rotation(s.rest_parent(id))?;
+            rigid_rotation(s.bones[id].rest_world_mat)?;
+        }
+        Some(Self {
+            shoulder: shoulder.filter(|&sh| rigid_rotation(s.rest_parent(sh)).is_some()),
+            upper,
+            lower,
+            hand,
+            sign: if side == 0 { 1. } else { -1. },
+        })
+    }
+}
+
+/// Map anatomical +X (the character's left) to the bind pose. Keep the
+/// stage's vertical and sensor coordinates unchanged. A single arm may
+/// supply a clavicle, but its elbow or hand can be posed in any direction.
+fn bind_facing(position: impl Fn(Joint) -> Option<Vec3>) -> Quat {
+    use Joint::*;
+    for (left, right) in [
+        (LeftUpperArm, RightUpperArm),
+        (LeftUpperLeg, RightUpperLeg),
+        (LeftShoulder, RightShoulder),
+        (LeftEye, RightEye),
+        (LeftUpperArm, LeftShoulder),
+        (RightShoulder, RightUpperArm),
+        (LeftUpperArm, Chest),
+        (Chest, RightUpperArm),
+        (LeftUpperArm, Neck),
+        (Neck, RightUpperArm),
+    ] {
+        let Some((a, b)) = position(left).zip(position(right)) else {
+            continue;
+        };
+        let d = a - b;
+        let horizontal = d.reject_from_normalized(Vec3::Y);
+        if horizontal.length_squared() > (0.5 * d.length_squared()).max(1e-10) {
+            return Quat::from_rotation_y((-d.z).atan2(d.x));
+        }
+    }
+    Quat::IDENTITY
+}
+
 #[derive(Default, Debug)]
 pub struct BodyRig {
     pub indices: BTreeMap<Joint, usize>,
     evaluation: Vec<(Joint, usize)>,
     torso_length: f32,
+    pub(crate) facing: Quat,
+    pub(crate) arms: [Option<ArmChain>; 2],
+    pub(crate) hands: [Option<HandRig>; 2],
 }
 
 pub fn unique_bone(s: &Skeleton, name: &str) -> Result<usize> {
@@ -272,7 +362,7 @@ impl BodyRig {
             if let Some((end, tip)) = role.tip().and_then(|r| indices.get(&r).map(|&i| (r, i))) {
                 ensure!(s.is_ancestor(id, tip), "{role:?} 必须是 {end:?} 的祖先");
                 ensure!(
-                    s.world_pos(id).distance_squared(s.world_pos(tip)) > 1e-10,
+                    s.rest_pos(id).distance_squared(s.rest_pos(tip)) > 1e-10,
                     "关节重合 {role:?} 与 {end:?}"
                 );
             }
@@ -296,11 +386,7 @@ impl BodyRig {
             .iter()
             .filter_map(|&id| by_bone.get(&id).map(|&role| (role, id)))
             .collect();
-        let position = |j| {
-            indices
-                .get(&j)
-                .map(|&i| s.bones[i].rest_world_mat.w_axis.truncate())
-        };
+        let position = |j| indices.get(&j).map(|&i| s.rest_pos(i));
         let shoulders = position(Joint::LeftUpperArm)
             .zip(position(Joint::RightUpperArm))
             .map(|(a, b)| (a + b) * 0.5);
@@ -314,6 +400,9 @@ impl BodyRig {
             })
             .unwrap_or(0.5);
         Ok(Self {
+            facing: bind_facing(position),
+            hands: Side::ALL.map(|side| HandRig::resolve(s, &indices, side)),
+            arms: [0, 1].map(|side| ArmChain::resolve(s, &indices, side)),
             indices,
             evaluation,
             torso_length,
@@ -324,6 +413,22 @@ impl BodyRig {
         self.indices
             .contains_key(&Joint::Hips)
             .then_some(self.torso_length)
+    }
+
+    // A device may send all of its channels to a partially mapped avatar.
+    // Only a rotation or projected segment we can apply takes over idle.
+    pub(crate) fn drives(&self, pose: &Pose, role: Joint) -> bool {
+        self.indices.contains_key(&role)
+            && (pose.joints.contains_key(&role)
+                || pose.hands.iter().any(|(side, hand)| {
+                    role == side.wrist()
+                        && hand.direction.is_some()
+                        && self.hands[*side as usize].is_some()
+                })
+                || (pose.directions.contains_key(&role)
+                    && role
+                        .tip()
+                        .is_some_and(|tip| self.indices.contains_key(&tip))))
     }
 
     pub fn segments(&self) -> Vec<Joint> {
@@ -393,19 +498,121 @@ impl BodyRig {
     }
 
     pub fn apply_joints(&self, s: &mut Skeleton, pose: &Pose, view: &TrackingView) {
+        let arm_shoulder = |role| match role {
+            Joint::LeftUpperArm => Some(Joint::LeftShoulder),
+            Joint::RightUpperArm => Some(Joint::RightShoulder),
+            _ => None,
+        };
         for &(role, id) in &self.evaluation {
             if role == Joint::Hips {
                 continue;
             }
+            if !pose.hands.is_empty() {
+                let hand = match role {
+                    Joint::LeftHand => self.hands[0].as_ref(),
+                    Joint::RightHand => self.hands[1].as_ref(),
+                    _ => None,
+                };
+                if let Some(hand) = hand {
+                    hand.apply(s, pose, view);
+                }
+            }
             if let Some(dir) = pose.directions.get(&role) {
                 if let Some(&tip) = role.tip().and_then(|k| self.indices.get(&k)) {
                     view.align(s, id, tip, *dir);
+                    if let Some(sh_role) = arm_shoulder(role) {
+                        if !pose.directions.contains_key(&sh_role)
+                            && !pose.joints.contains_key(&sh_role)
+                        {
+                            if let Some(&sh_id) = self
+                                .indices
+                                .get(&sh_role)
+                                .filter(|&&p| s.is_ancestor(p, id))
+                            {
+                                if lift_clavicle(s, sh_id, id, tip, 1.0) {
+                                    view.align(s, id, tip, *dir);
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
                 self.apply_rotation(s, pose, role, id);
+                if matches!(pose.space, Space::WorldAbsolute | Space::WorldDelta)
+                    && pose.joints.contains_key(&role)
+                {
+                    if let (Some(sh_role), Some(&tip)) = (
+                        arm_shoulder(role),
+                        role.tip().and_then(|k| self.indices.get(&k)),
+                    ) {
+                        if !pose.directions.contains_key(&sh_role)
+                            && !pose.joints.contains_key(&sh_role)
+                        {
+                            if let Some(&sh_id) = self
+                                .indices
+                                .get(&sh_role)
+                                .filter(|&&p| s.is_ancestor(p, id))
+                            {
+                                if lift_clavicle(s, sh_id, id, tip, 1.0) {
+                                    self.apply_rotation(s, pose, role, id);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+/// Scapulohumeral rhythm: when an arm is raised above rest while its clavicle is
+/// not explicitly driven, elevate the clavicle smoothly to share elevation past the
+/// first 14° (capped at 30°), preventing single-joint LBS shoulder creases.
+pub(crate) fn lift_clavicle(
+    s: &mut Skeleton,
+    sh_id: usize,
+    ua_id: usize,
+    tip_id: usize,
+    weight: f32,
+) -> bool {
+    let parent_rot = s.bones[sh_id]
+        .parent
+        .map_or(Quat::IDENTITY, |p| s.world_rot(p));
+    let rest_parent_rot = s.bones[sh_id].parent.map_or(Quat::IDENTITY, |p| {
+        s.bones[p]
+            .rest_world_mat
+            .to_scale_rotation_translation()
+            .1
+            .normalize()
+    });
+    let delta_torso = (parent_rot * rest_parent_rot.inverse()).normalize();
+    let rest_pos = |i: usize| s.bones[i].rest_world_mat.w_axis.truncate();
+    let Some(v_rest) = (rest_pos(tip_id) - rest_pos(ua_id)).try_normalize() else {
+        return false;
+    };
+    let Some(v_clav) = (rest_pos(ua_id) - rest_pos(sh_id)).try_normalize() else {
+        return false;
+    };
+    let Some(v_arm) =
+        (delta_torso.inverse() * (s.world_pos(tip_id) - s.world_pos(ua_id))).try_normalize()
+    else {
+        return false;
+    };
+    let elev_rest = (-v_rest.y).clamp(-1.0, 1.0).acos();
+    let elev_now = (-v_arm.y).clamp(-1.0, 1.0).acos();
+    let rise = (elev_now - elev_rest).max(0.0);
+    let onset = 14.0_f32.to_radians();
+    let clav_rad =
+        ((rise - onset).max(0.0) * 0.36).min(30.0_f32.to_radians()) * weight.clamp(0.0, 1.0);
+    if clav_rad < 1e-4 {
+        return false;
+    }
+    let Some(axis_rest) = v_clav.cross(Vec3::Y).try_normalize() else {
+        return false;
+    };
+    let q_clav_w = Quat::from_axis_angle(delta_torso * axis_rest, clav_rad);
+    s.set_world_rot(sh_id, (q_clav_w * s.world_rot(sh_id)).normalize());
+    true
 }
 
 #[cfg(test)]
@@ -467,6 +674,84 @@ mod tests {
             &TrackingView::default(),
         );
         assert!(model.skeleton.world_pos(hips).abs_diff_eq(rest, 1e-5));
+    }
+
+    #[test]
+    fn raised_arm_direction_shares_elevation_with_untracked_shoulder() {
+        let mut model = load_glb_model(GLB).unwrap();
+        let mut m: AvatarManifest = serde_json::from_str(MANIFEST).unwrap();
+        let chest = model
+            .skeleton
+            .find(m.rig.humanoid[&Joint::Chest].as_str())
+            .unwrap();
+        let sh_idx = model.skeleton.bones.len();
+        let l_ua = model
+            .skeleton
+            .find(m.rig.humanoid[&Joint::LeftUpperArm].as_str())
+            .unwrap();
+        let mut sh = model.skeleton.bones[l_ua].clone();
+        sh.name = "SyntheticShoulder_L".into();
+        sh.parent = Some(chest);
+        sh.children = vec![l_ua];
+        sh.rest_local_pos = Vec3::new(0.05, 0.1, 0.0);
+        sh.local_pos = sh.rest_local_pos;
+        sh.rest_local_rot = Quat::IDENTITY;
+        sh.local_rot = Quat::IDENTITY;
+        sh.is_joint = true;
+        model.skeleton.bones.push(sh);
+        model.skeleton.bones[chest].children.retain(|&c| c != l_ua);
+        model.skeleton.bones[chest].children.push(sh_idx);
+        model.skeleton.bones[l_ua].parent = Some(sh_idx);
+        model.skeleton.bones[l_ua].rest_local_pos = Vec3::new(0.15, 0.0, 0.0);
+        model.skeleton.bones[l_ua].local_pos = Vec3::new(0.15, 0.0, 0.0);
+        model
+            .skeleton
+            .name_to_bone
+            .insert("SyntheticShoulder_L".into(), sh_idx);
+        model.skeleton.joint_bones.push(sh_idx);
+        let pos_ua = model
+            .skeleton
+            .eval_order
+            .iter()
+            .position(|&i| i == l_ua)
+            .unwrap();
+        model.skeleton.eval_order.insert(pos_ua, sh_idx);
+        model.skeleton.update_world_matrices();
+        for b in &mut model.skeleton.bones {
+            b.rest_world_mat = b.world_mat;
+        }
+        m.rig
+            .humanoid
+            .insert(Joint::LeftShoulder, "SyntheticShoulder_L".into());
+        let mut rig = RigAnimState::new(&model, &m).unwrap();
+        let mut physics = PhysicsSystem::from_config(&model.skeleton, &Default::default());
+        rig.idle_enabled = false;
+        let rest_sh = model.skeleton.world_rot(sh_idx);
+        let mut f = FaceFrame {
+            body_only: true,
+            ..Default::default()
+        };
+        f.pose.directions.insert(Joint::LeftUpperArm, [0.9, 0.3]);
+        rig.update_pose(
+            &mut model,
+            &mut physics,
+            1. / 60.,
+            Some(&f),
+            &[],
+            &TrackingView::default(),
+        );
+        let l_el = rig.body.indices[&Joint::LeftLowerArm];
+        let dir = (model.skeleton.world_pos(l_el) - model.skeleton.world_pos(l_ua)).normalize();
+        let want = Vec3::new(0.9, 0.3, 0.0).normalize();
+        assert!(dir.truncate().normalize().dot(want.truncate()) > 0.999);
+        assert!(
+            model
+                .skeleton
+                .world_rot(sh_idx)
+                .angle_between(rest_sh)
+                .to_degrees()
+                > 15.0
+        );
     }
 
     #[test]

@@ -4,6 +4,10 @@ pub mod body;
 pub mod first_person;
 pub mod fitting;
 pub mod gltf_loader;
+pub mod hands;
+mod idle;
+#[cfg(test)]
+mod idle_tests;
 pub mod tracking_view;
 pub use tracking_view::TrackingView;
 pub mod materials;

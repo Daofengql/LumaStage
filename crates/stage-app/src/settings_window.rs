@@ -29,6 +29,9 @@ fn resource(path: &str) -> Option<(&'static str, &'static [u8])> {
             "application/octet-stream",
             media!("pose_landmarker_lite.task"),
         ),
+        "/mediapipe/hand_landmarker.task" => {
+            ("application/octet-stream", media!("hand_landmarker.task"))
+        }
         "/mediapipe/face_landmarker.task" => {
             ("application/octet-stream", media!("face_landmarker.task"))
         }

@@ -19,12 +19,19 @@ export const cameraError = ref(false)
 
 const deviceKey='lumastage.camera'
 const bodyKey='lumastage.body'
+const handsKey='lumastage.hands'
 function readChoice(key:string) {
   try { return localStorage.getItem(key)??'' } catch { return '' }
 }
 export const deviceId=ref(readChoice(deviceKey))
 const initial=readChoice(bodyKey)
 export const bodyMode=ref(initial==='off'||initial==='full'?initial:'torso')
+export const handTracking=ref(readChoice(handsKey)!=='off')
+export const handStatus=ref('')
+export function setHandTracking(value:boolean) {
+  handTracking.value=value
+  remember(handsKey,value?'on':'off')
+}
 export const hipOrigin=ref<HipOrigin>()
 export const currentHip=ref<HipOrigin>()
 export function centerHips() { hipOrigin.value=currentHip.value }
@@ -51,7 +58,8 @@ function remember(key:string,value:string) {
   saveChoices()
 }
 export function saveChoices() {
-  const label=pendingChoices.size>1?'摄像头和追踪范围':pendingChoices.has(deviceKey)?'摄像头选择':'追踪范围'
+  const label=pendingChoices.size>1?'追踪设置':pendingChoices.has(deviceKey)?'摄像头选择':
+    pendingChoices.has(handsKey)?'手部追踪':'追踪范围'
   for(const [key,value] of pendingChoices) {
     try {
       localStorage.setItem(key,value)
@@ -173,7 +181,7 @@ export function stopCamera(reason = '') {
   filter.previous = torsoFilter.previous = undefined
   if (!centerSaveFailed.value) centerNotice.value=''
   currentDevice.value=''
-  bodyStatus.value=''
+  bodyStatus.value=handStatus.value=''
   hipOrigin.value=currentHip.value=undefined
   current?.abort()
   current = undefined
@@ -253,6 +261,12 @@ export async function startCamera() {
     urls.push(URL.createObjectURL(loader), URL.createObjectURL(binary))
     const wasm={wasmLoaderPath:urls[0],wasmBinaryPath:urls[1]}
     body=new BodyTracker(wasm)
+    const stopWatch=watch([bodyMode,handTracking],([mode,enabled])=>{
+      handStatus.value=''
+      if(mode==='off') body!.stop()
+      else body!.enableHands(mode==='full' && enabled)
+    },{flush:'sync'})
+    signal.addEventListener('abort',stopWatch,{once:true})
     worker = new FaceWorker()
     worker.onerror = inferenceError
     worker.onmessage = async ({ data }) => {
@@ -261,7 +275,10 @@ export async function startCamera() {
       if (data.error) return inferenceError()
       const now=performance.now()
       const full=bodyMode.value==='full'
-      const {pose,limbs,status}=body!.sample(now,full)
+      const {pose,limbs,status,hands,handStatus:statusHands}=body!.sample(now,full,handTracking.value)
+      handStatus.value=statusHands
+      data.handStatus=statusHands
+      if(data.image) data.hands=hands.map(({side,points})=>({side,points}))
       const torso=bodyMode.value==='off' ? null : pose
       bodyStatus.value=bodyMode.value==='off' ? '已关闭' : status
       data.bodyStatus=bodyStatus.value
@@ -274,13 +291,16 @@ export async function startCamera() {
       const tuned=torsoFilter.process({...profile.neutral,...angles},profile,now)
       const root=hipOffset(hipOrigin.value,currentHip.value)
       const hasDirections=limbs && Object.keys(limbs.directions).length>0
-      const bodyFrame=torso || hasDirections || root ? {
+      const bodyFrame=torso || hasDirections || root || hands.length ? {
         body_roll:tuned.body_roll,body_yaw:tuned.body_yaw,
-        pose:{directions:limbs?.directions??{},screen_root:root}
+        pose:{directions:limbs?.directions??{},screen_root:root,
+          hands:hands.length?Object.fromEntries(hands.map(hand=>[hand.side,hand.pose])):undefined}
       } : null
       data.bodyFrame=bodyFrame
       cameraStatus.value = data.ready ? '正在寻找人脸…' : data.frame ? '正在追踪面部'
-        : bodyFrame ? '仅追踪到身体' : '请让人脸进入画面'
+        : torso || hasDirections || root ? (hands.length ? '正在追踪身体和手部' : '仅追踪到身体')
+        : hands.length ? '仅追踪到手部' : '请让人脸进入画面'
+      data.status=cameraStatus.value
       latest = data.frame ? {...data.frame,...angles} : null
       if(latest && centerWarning.value && !centerSaveFailed.value) centerNotice.value=''
       let frame
@@ -312,7 +332,7 @@ export async function startCamera() {
           clearTimeout(timer)
           timer = window.setTimeout(inferenceError, 10000)
           const time=performance.now()
-          if (bodyMode.value!=='off') body!.update(image,time,bodyMode.value==='full')
+          if (bodyMode.value!=='off') body!.update(image,time,bodyMode.value==='full',handTracking.value)
           else body!.stop()
           worker!.postMessage({ image, time, preview: !!state.previewOpen }, [image])
         } finally {

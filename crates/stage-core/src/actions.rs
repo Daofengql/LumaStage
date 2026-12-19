@@ -1,7 +1,7 @@
 //! Short additive clips. Packs carry data only. A single player combines a clip
 //! with tracking, then physics and constraints run on the resulting pose.
 use crate::{
-    body::{unique_bone, BodyRig, Joint},
+    body::{unique_bone, ArmChain, BodyRig, Joint},
     LoadedModel, Skeleton,
 };
 use anyhow::{ensure, Result};
@@ -126,35 +126,48 @@ fn sample<T>(keys: &[T], t: f32, time: impl Fn(&T) -> f32) -> (&T, &T, f32) {
     (a, b, u * u * (3. - 2. * u))
 }
 
+impl Clip {
+    fn weight(&self, t: f32) -> f32 {
+        (t.min(self.duration - t) / (self.duration * 0.2).min(0.12)).clamp(0., 1.)
+    }
+}
+
 // A wave targets the current upper arm and forearm directly. A fixed additive
 // angle would double the lift if tracking already has the arm raised.
 struct Wave {
-    upper: usize,
-    lower: usize,
-    hand: usize,
-    side: f32,
+    arm: ArmChain,
 }
 impl Wave {
-    fn apply(&self, s: &mut Skeleton, phase: f32) {
+    fn weight(phase: f32) -> f32 {
         let ramp = (phase.min(1. - phase) * 7.).clamp(0., 1.);
-        let weight = ramp * ramp * (3. - 2. * ramp);
+        ramp * ramp * (3. - 2. * ramp)
+    }
+    fn apply(&self, s: &mut Skeleton, phase: f32, facing: Quat) {
+        let arm = self.arm;
+        let weight = Self::weight(phase);
         let swing = ((phase * 7. - 1.) * std::f32::consts::PI).cos() * 20.;
-        for (joint, tip, degrees) in [
-            (self.upper, self.lower, 75. * self.side),
-            (self.lower, self.hand, -swing * self.side),
-        ] {
+        let aim = |s: &mut Skeleton, joint: usize, tip: usize, degrees: f32| {
             let Some(current) = (s.world_pos(tip) - s.world_pos(joint)).try_normalize() else {
-                continue;
+                return;
             };
             let goal = Quat::from_rotation_z(-degrees.to_radians()) * glam::Vec3::Y;
-            let swing = Quat::IDENTITY.slerp(Quat::from_rotation_arc(current, goal), weight);
-            s.set_world_rot(joint, (swing * s.world_rot(joint)).normalize());
+            let delta = Quat::from_rotation_arc(facing.inverse() * current, goal);
+            let turn = facing * Quat::IDENTITY.slerp(delta, weight) * facing.inverse();
+            s.set_world_rot(joint, (turn * s.world_rot(joint)).normalize());
+        };
+        aim(s, arm.upper, arm.lower, 75. * arm.sign);
+        if let Some(sh) = arm.shoulder {
+            if crate::body::lift_clavicle(s, sh, arm.upper, arm.lower, weight) {
+                aim(s, arm.upper, arm.lower, 75. * arm.sign);
+            }
         }
+        aim(s, arm.lower, arm.hand, -swing * arm.sign);
     }
 }
 
 #[derive(Default)]
 pub struct Player {
+    facing: Quat,
     wave: Option<Wave>,
     pub clips: Vec<Clip>,
     active: Option<usize>,
@@ -197,44 +210,19 @@ impl Player {
                 tracks: vec![track(id, &[zero, tilt, tilt, zero], 1.6)],
             });
         }
-        let mut wave = None;
-        for (upper, lower, hand, sign) in [
-            (
-                Joint::RightUpperArm,
-                Joint::RightLowerArm,
-                Joint::RightHand,
-                -1.,
-            ),
-            (
-                Joint::LeftUpperArm,
-                Joint::LeftLowerArm,
-                Joint::LeftHand,
-                1.,
-            ),
-        ] {
-            if let (Some(&u), Some(&l), Some(&h)) = (
-                rig.indices.get(&upper),
-                rig.indices.get(&lower),
-                rig.indices.get(&hand),
-            ) {
-                wave = Some(Wave {
-                    upper: u,
-                    lower: l,
-                    hand: h,
-                    side: sign,
-                });
-                clips.push(Clip {
-                    id: "@wave".into(),
-                    label: "挥手".into(),
-                    duration: 1.8,
-                    tracks: vec![],
-                });
-                break;
-            }
+        let wave = rig.arms[1].or(rig.arms[0]).map(|arm| Wave { arm });
+        if wave.is_some() {
+            clips.push(Clip {
+                id: "@wave".into(),
+                label: "挥手".into(),
+                duration: 1.8,
+                tracks: vec![],
+            });
         }
         let builtin_count = clips.len();
         clips.extend_from_slice(custom);
         Self {
+            facing: rig.facing,
             clips,
             wave,
             builtin_count,
@@ -256,6 +244,35 @@ impl Player {
         }
         false
     }
+    // Fade out only the parts of the idle pose keyed by an authored clip.
+    pub(crate) fn rotation_weight(
+        &self,
+        s: &Skeleton,
+        dt: f32,
+        affects: impl Fn(usize) -> bool,
+    ) -> f32 {
+        let Some(i) = self.active.filter(|&i| i >= self.builtin_count) else {
+            return 0.;
+        };
+        let clip = &self.clips[i];
+        if clip.tracks.iter().any(|track| matches!(track, Track::Rotation { bone, .. } if s.find(bone).is_some_and(&affects))) {
+            clip.weight(self.elapsed + dt)
+        } else {
+            0.
+        }
+    }
+
+    // Idle evaluates before tick. Use the same envelope so the waving hand
+    // opens during the lift and relaxes again as the arm comes down.
+    pub(crate) fn wave_weight(&self, hand: usize, dt: f32) -> f32 {
+        if let Some(i) = self.active {
+            if self.clips[i].id == "@wave" && self.wave.as_ref().is_some_and(|w| w.arm.hand == hand)
+            {
+                return Wave::weight((self.elapsed + dt) / self.clips[i].duration);
+            }
+        }
+        0.
+    }
     pub fn tick(&mut self, s: &mut Skeleton, weights: &mut HashMap<String, f32>, dt: f32) {
         let Some(i) = self.active else { return };
         let c = &self.clips[i];
@@ -267,11 +284,11 @@ impl Player {
         }
         if c.id == "@wave" {
             if let Some(wave) = &self.wave {
-                wave.apply(s, t / c.duration);
+                wave.apply(s, t / c.duration, self.facing);
             }
             return;
         }
-        let blend = (t.min(c.duration - t) / (c.duration * 0.2).min(0.12)).clamp(0., 1.);
+        let blend = c.weight(t);
         for track in &c.tracks {
             match track {
                 Track::Rotation { bone, keys } => {
@@ -280,7 +297,8 @@ impl Player {
                     let q = rotation(a.degrees).slerp(rotation(b.degrees), u);
                     let delta = Quat::IDENTITY.slerp(q, blend);
                     if i < self.builtin_count {
-                        s.set_world_rot(id, (delta * s.world_rot(id)).normalize());
+                        let world = self.facing * delta * self.facing.inverse();
+                        s.set_world_rot(id, (world * s.world_rot(id)).normalize());
                     } else {
                         s.bones[id].local_rot = (s.bones[id].local_rot * delta).normalize();
                         s.update_subtree(id);

@@ -232,8 +232,31 @@ def orbit():
         part('sleeve','upper_arm',.244,1.111,-.035,(.056,.152,.064),ink)
         part('elbow','lower_arm',.261,.987,-.054,(.066,.064,.07),gold)
         part('cuff','lower_arm',.271,.875,-.01,(.075,.139,.093),cream)
-        part('glove','hand',.28,.724,.044,(.069,.099,.08),coral)
-        part('thumb','hand',.226,.741,.081,(.033,.051,.036),gold)
+        part('glove','hand',.276,.721,.033,(.049,.066,.068),coral)
+        # Movable glove segments. The two palms face inward and slightly
+        # forward, so neither flexion nor spread uses a global joint axis.
+        for digit,offset,height,lengths in [
+            ('index',  .041,.679,(.035,.025,.020)),
+            ('middle', .014,.677,(.038,.027,.022)),
+            ('ring',  -.014,.678,(.035,.025,.021)),
+            ('little',-.041,.686,(.028,.019,.017)),
+        ]:
+            x,z=.276+offset*.5,.033+offset*sqrt(.75)
+            parent='hand'
+            for section,length in zip(('proximal','intermediate','distal'),lengths):
+                role=digit+'_'+section
+                joint(role,parent,x,height,z)
+                color=gold if section=='distal' else coral
+                part(role,role,x,height-length/2,z,(.0135,length/2+.009,.0135),color)
+                height-=length
+                parent=role
+        parent='hand'
+        for i,section in enumerate(('proximal','intermediate','distal')):
+            role='thumb_'+section
+            x,y,z=.251-i*.006,.741-i*.016,.077+i*.017
+            joint(role,parent,x,y,z)
+            part(role,role,x-.003,y-.008,z+.0085,(.018,.019,.019),gold)
+            parent=role
         part('thigh','upper_leg',.096,.708,.027,(.073,.232,.086),ink)
         part('knee','lower_leg',.097,.516,.054,(.083,.084,.089),coral)
         part('pad','lower_leg',.097,.515,.125,(.046,.047,.024),gold)
@@ -245,6 +268,7 @@ def orbit():
     m.build(root)
     data = manifest(root.name,'小轨 · 舞步',m.roles,
                     {'blink_left':'close_left','blink_right':'close_right','jaw_open':'voice'})
+    data['version'] = '1.1.0'
     data['first_person'] = {'eye_offset_m': [0, .156, .243]}
     data['camera_presets'].append({'id':'angle','label':'斜侧面','target':[0,1,0],
                                    'distance':3.55,'yaw':.82,'pitch':.18})

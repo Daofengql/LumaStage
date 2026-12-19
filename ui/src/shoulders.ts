@@ -44,8 +44,10 @@ const segments = [
 ] as const
 type XY = [number,number]
 export type HipOrigin = { x:number,y:number,scale:number }
+export type HandRegion={x:number,y:number,size:number}
 export type Limbs = {
-  directions:Record<string,XY>, lines:[XY,XY][], center?:HipOrigin
+  handRegions?:HandRegion[]
+  directions:Record<string,XY>, lines:[XY,XY][], center?:HipOrigin, wrists:{left?:XY,right?:XY}
 }
 
 export function limbs(points:Point[]|undefined,width:number,height:number):Limbs|null {
@@ -73,7 +75,26 @@ export function limbs(points:Point[]|undefined,width:number,height:number):Limbs
       if(torso>.09) center={x,y,scale:1/torso}
     }
   }
-  return lines.length ? {directions,lines,center} : null
+  const wrist=(p?:Point):XY|undefined=>visible(p)?[p.x,p.y]:undefined
+  const wrists={left:wrist(points[15]),right:wrist(points[16])}
+  const regions=center && wrists.left && wrists.right
+    ? handRegions(wrists.left,wrists.right,width/center.scale,width,height) : undefined
+  return lines.length || wrists.left || wrists.right ? {directions,lines,center,wrists,handRegions:regions} : null
+}
+
+// The palm detector resizes its input to a small square. In a full-length
+// shot, pack two square wrist views into the same inference. Merge close
+// wrists so a crossing hand never appears in two copies of the image.
+export function handRegions(left:XY,right:XY,torso:number,width:number,height:number):HandRegion[]|undefined {
+  const size=Math.max(80,1.22*torso)
+  if(!(size<Math.max(width,height)*.45)) return
+  const [lx,ly]=[left[0]*width,left[1]*height]
+  const [rx,ry]=[right[0]*width,right[1]*height]
+  const box=(x:number,y:number,size:number)=>({x:x-size/2,y:y-size/2,size})
+  const distance=Math.max(Math.abs(lx-rx),Math.abs(ly-ry))
+  return distance<size
+    ? [box((lx+rx)/2,(ly+ry)/2,size+distance)]
+    : [box(lx,ly,size),box(rx,ry,size)]
 }
 
 export function hipOffset(origin?:HipOrigin,now?:HipOrigin):XY|undefined {

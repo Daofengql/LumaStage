@@ -194,7 +194,8 @@
           "maxItems": 256,
           "uniqueItems": true
         },
-        "default": {"type": "boolean"}
+        "default": {"type": "boolean"},
+        "locks_jaw": {"type": "boolean"}
       }
     },
     "expression": {

@@ -27,6 +27,14 @@ const a=computed(()=>state.avatar!),p=computed(()=>state.preset!)
 <section v-if="(a.capabilities.idle || (p.pet_mode && a.pet.idle_actions.length)) || a.capabilities.follow_cursor">
   <header><h2><Sparkles/>自动动作</h2></header>
   <Switch v-if="(a.capabilities.idle || (p.pet_mode && a.pet.idle_actions.length))" label="待机动画" :value="p.idle_enabled" @change="set('idle_enabled',$event)"/>
+  <template v-if="p.idle_enabled">
+    <Dial v-if="a.capabilities.idle_stance || a.capabilities.idle_arms" :label="a.capabilities.idle_stance?'身体摆幅':'手臂摆幅'"
+      :min="0" :max="150" :step="5" :digits="0" unit="%" :value="p.idle_motion" @change="set('idle_motion',$event)"/>
+    <Switch v-if="a.capabilities.relax_arms || a.capabilities.idle_fingers"
+      :label="a.capabilities.relax_arms?'放松手势':'放松手指'"
+      :hint="a.capabilities.relax_arms?'自然垂手，手肘微弯。追踪时跟随你的动作。':'手指轻轻弯曲。追踪时跟随你的动作。'"
+      :value="p.relax_hands" @change="set('relax_hands',$event)"/>
+  </template>
   <Switch v-if="a.capabilities.follow_cursor" label="视线跟随鼠标" hint="追踪到面部时会自动暂停。" :value="p.cursor_follow" @change="set('cursor_follow',$event)"/>
 </section>
 <details v-if="a.capabilities.blink && p.idle_enabled" class="fold">

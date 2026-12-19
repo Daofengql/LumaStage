@@ -88,6 +88,7 @@ impl Scene {
         if !crate::video::valid_limit(self.preset.fps_limit) {
             self.preset.fps_limit = 60;
         }
+        self.preset.idle_motion = self.preset.idle_motion.clamp(0., 150.);
         let [w, h] = self.preset.window_size();
         self.resize(w, h);
         if saved.is_none() {
@@ -209,6 +210,7 @@ impl Scene {
     pub fn apply(&mut self) {
         let p = &self.preset;
         self.rig.idle_enabled = p.idle_enabled;
+        self.rig.configure_idle(p.idle_motion, p.relax_hands);
         self.rig
             .blink
             .configure(p.blink_rate, p.blink_ms, p.blink_jitter);
@@ -216,6 +218,7 @@ impl Scene {
         self.rig.active_expr_id = p.active_expr_id.clone();
         self.rig.wind_strength = p.wind_strength;
         self.rig.physics_enabled = p.physics_enabled;
+        self.rig.jaw_locked = self.avatar.manifest.is_jaw_locked(&p.toggle_states);
         self.lighting = p.to_light_settings();
         for prim in &self.avatar.model.primitives {
             if self

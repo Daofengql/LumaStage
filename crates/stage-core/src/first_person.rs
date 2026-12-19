@@ -198,6 +198,7 @@ impl Pose {
     pub fn is_head_tracked_3d(&self) -> bool {
         self.joints.contains_key(&Joint::Head)
             && self.directions.is_empty()
+            && self.hands.is_empty()
             && self.screen_root.is_none()
             && self.valid()
     }

@@ -60,6 +60,44 @@ def check_eyes(views, output, supported):
     print(f"{output.name}: first-person hands, feet, rotations, level black and opaque background passed")
 
 
+def check_idle(idle, output, caps, bind):
+    from PIL import Image, ImageChops
+    if not (caps["idle_stance"] or caps["idle_arms"]):
+        require(idle is None, "unexpected standing or arm animation")
+        return
+    frames = idle["frames"]
+    expected = ["17_idle_a.png", "18_idle_mid.png", "19_idle_b.png"]
+    require([f["image"] for f in frames] == expected, "missing idle frames")
+    images = []
+    for frame in frames:
+        with Image.open(output / frame["image"]) as image:
+            images.append(image.convert("RGB"))
+        require(set(frame["positions_m"]) == set(bind), "incomplete idle pose")
+        require(all(math.isfinite(x) for v in frame["positions_m"].values() for x in v),
+                "invalid idle pose")
+    for a, b in zip(images, images[1:]):
+        require(ImageChops.difference(a, b).getbbox(), "idle image did not change")
+    points = [frame["positions_m"] for frame in frames]
+    if caps["idle_stance"]:
+        require(0 <= idle["max_foot_drift_m"] < 2e-5, "feet slide during stance")
+        centre = bind["hips"]["world_position"][0]
+        require(points[0]["hips"][0] > centre + .01 and points[-1]["hips"][0] < centre - .01,
+                "weight did not transfer between legs")
+        for side in ["left", "right"]:
+            knee = side + "_lower_leg"
+            require(math.dist(points[0][knee], points[-1][knee]) > .01, "stationary knee")
+    if caps["idle_arms"]:
+        for side in ["left", "right"]:
+            hand = side + "_hand"
+            shoulder = side + "_upper_arm"
+            if hand not in bind or shoulder not in bind:
+                continue
+            # Remove the torso translation so a frozen arm cannot pass by swaying with the hips.
+            offsets = [[x-y for x, y in zip(p[hand], p[shoulder])] for p in points]
+            require(max(math.dist(offsets[0], v) for v in offsets[1:]) > .005, "rigid wrist")
+    print(f"{output.name}: idle poses passed, maximum foot drift {idle['max_foot_drift_m']} m")
+
+
 def exercise(engine, schemas, temp, gpu):
     count = 0
     for name in ["nova-motion", "nova-studio", "orbit-step"]:
@@ -88,7 +126,9 @@ def exercise(engine, schemas, temp, gpu):
         caps = report["capabilities"]
         require(all(caps[k] for k in ("blink", "face", "body", "lean", "idle", "follow_cursor")), "missing shared capabilities")
         require(caps["sway"] == (source.name == "nova-motion"), "incorrect sway support")
-        for key in ("arms", "legs", "position", "first_person"):
+        for key in ("fingers", "idle_fingers"):
+            require(caps[key] == (source.name == "orbit-step"), f"incorrect {key} support")
+        for key in ("arms", "wrists", "legs", "position", "first_person", "idle_arms", "relax_arms", "idle_stance"):
             require(caps[key] == (source.name != "nova-studio"), f"incorrect {key} support")
         first = report["first_person"]
         if caps["first_person"]:
@@ -133,6 +173,7 @@ def exercise(engine, schemas, temp, gpu):
             audit = read_json(output / "verify_audit.json")
             require(audit["hit_probes"] == 2, "missing transparent or solid hit test")
             check_eyes(audit["first_person"], output, caps["first_person"])
+            check_idle(audit["idle"], output, caps, bind)
             for image in ["03_transparent.png", "04_pet.png"]:
                 alpha = Image.open(output / image).getchannel("A")
                 require(alpha.getextrema() == (0, 255), "incorrect transparent background")
@@ -178,6 +219,19 @@ def exercise(engine, schemas, temp, gpu):
             "static character claims tracking or sway")
     print("minimal unbound character passed")
 
+    def remove_roles(*roles):
+        def edit(m):
+            for role in roles:
+                del m["rig"]["humanoid"][role]
+        return edit
+
+    partial = attempt("no-left-foot", "manifest.json", remove_roles("left_foot"), valid=True)
+    require(partial["capabilities"]["idle_arms"] and not partial["capabilities"]["idle_stance"],
+            "incomplete leg must disable only weight transfer")
+    partial = attempt("one-hand", "manifest.json", remove_roles("right_hand"), valid=True)
+    require(partial["capabilities"]["idle_arms"] and partial["capabilities"]["idle_stance"],
+            "one hand must still support arm idle")
+
     errors = {
         "duplicate": b'{"id":"first",' + original["manifest.json"].lstrip()[1:],
         "old": lambda m: m.update(schema_version=1),
@@ -222,6 +276,40 @@ def exercise(engine, schemas, temp, gpu):
     attempt("multi_skin", "model.glb", multi_skin, valid=True)
     with ZipFile(temp / "orbit-step.avatar") as z:
         second = {name: z.read(name) for name in z.namelist()}
+    # Rename every mapped node and every reference in an otherwise identical
+    # armature, including the model path. Results must depend only on bindings.
+    renamed = json.loads(second["manifest.json"])
+    remap = {name: f"節-{2000-i*13}" for i, name in enumerate(renamed["rig"]["humanoid"].values())}
+
+    def rename_nodes(doc):
+        for node in doc["nodes"]:
+            if node.get("name") in remap:
+                node["name"] = remap[node["name"]]
+
+    def rename_refs(value):
+        if isinstance(value, list):
+            return [rename_refs(v) for v in value]
+        if isinstance(value, dict):
+            return {k: rename_refs(v) for k, v in value.items()}
+        return remap.get(value, value)
+
+    renamed = rename_refs(renamed)
+    renamed.update(id="unrelated", name="自由骨架", model="puppet.glb")
+    schemas["manifest-v2"].validate(renamed)
+    alt = second.copy()
+    alt["puppet.glb"] = replace_glb(alt.pop("model.glb"), rename_nodes)
+    changed = attempt("remapped", "manifest.json", json.dumps(renamed).encode(), True, alt)
+    expected = validate(temp / "orbit-step.avatar", engine, temp / "reference.json")
+    for key in ("capabilities", "segments", "joints", "actions", "first_person"):
+        require(changed[key] == expected[key], f"renaming a role target changed {key}")
+    for role, pose in expected["bind_pose"].items():
+        require(changed["bind_pose"][role] == rename_refs(pose), f"changed binding for {role}")
+    for side in ("left", "right"):
+        channels = [key for key in changed["joints"] if key.startswith(side + "_")
+                    and key.endswith(("_proximal", "_intermediate", "_distal"))]
+        require(len(channels) == 15, f"{side} hand has missing knuckles")
+    print("all joints including fingers work under different bone, file and avatar names")
+
     for name, change in {
         "unknown_kind": lambda m: m.update(kind="flat"),
         "wrong_model_type": lambda m: m.update(model="manifest.json"),
@@ -259,6 +347,20 @@ def main():
     for mode in ["directions", "joints", "eyes"]:
         for i in range(120):
             control.validate({"seq": i, **frame(i / 10, mode)})
+    flex = [[0.2, 0.3, 0.1], [0, 0, 0], [0.8, 1.3, 0.5], [1, 1.3, 1], [1, 1.4, 1]]
+    hand = {"bend": flex}
+    other = {"direction": [0.6, 0.8], "bend": flex, "spread": [0, 0.2, 0, -0.1, -0.3]}
+    control.validate({"pose": {"hands": {"left": hand}}})
+    control.validate({"pose": {"hands": {"left": hand, "right": other},
+                               "joints": {"right_index_distal": [0, 0, 0, 1]},
+                               "directions": {"left_lower_arm": [1, 0]}}})
+    for bad in [{}, {"other": hand}, {"left": None}, {"right": {"direction": [1, 0]}},
+                {"left": {**hand, "direction": None}}, {"left": {**hand, "direction": [0, 0]}},
+                {"left": {**hand, "direction": [1, 0, 0]}}, {"left": {**hand, "unknown": True}},
+                {"left": {**hand, "spread": [0] * 4}}, {"right": {**hand, "spread": [0.7] * 5}},
+                {"left": {"bend": [[0] * 2] * 5}}, {"left": {"bend": flex[:4]}},
+                {"left": {"bend": [[-0.1] * 3] * 5}}, {"left": {"bend": [[2.2] * 3] * 5}}]:
+        require(not control.is_valid({"pose": {"hands": bad}}), f"bad hand accepted: {bad}")
     control.validate({"pose": None})
     control.validate({"control": {"action": "@nod"}, "smile": 0.5})
     control.validate({"pose": {"screen_root": [.25, -.5]}})
@@ -274,6 +376,7 @@ def main():
         {"pose": {"joints": {"hips": [0, 0, 0, 1]}, "positions": {"head": [0, 1, 0]}}},
         {"pose": {"eye_center": [0, 1.5, 0]}},
         {"pose": {**frame(0, "eyes")["pose"], "directions": {"left_upper_arm": [1, 0]}}},
+        {"pose": {**frame(0, "eyes")["pose"], "hands": {"left": hand}}},
         {"pose": {**frame(0, "eyes")["pose"], "screen_root": [0, 0]}},
         {"pose": {**frame(0, "eyes")["pose"], "positions": {"left_hand": [0, 110, 0]}}},
         {"pose": {**frame(0, "eyes")["pose"], "eye_center": [0, 1.5]}},

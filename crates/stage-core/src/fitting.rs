@@ -8,6 +8,7 @@ use crate::{
         Pose,
     },
     first_person::EyePose,
+    skeleton::bend,
     Skeleton,
 };
 use glam::{Mat3, Mat4, Quat, Vec3};
@@ -258,21 +259,6 @@ fn segment(a: Vec3, b: Vec3, x: Vec3, y: Vec3, thickness: f32) -> Mat4 {
             Mat3::from_quat(rot) * (linear + rank_one * (dst.length() / src.length() - thickness));
     }
     affine(linear, x - linear * a)
-}
-
-/// Two-link solution for devices with just a wrist/ankle tracker. Prefer the
-/// captured elbow/knee plane. The anatomical fallback handles straight chains.
-fn bend(start: Vec3, end: Vec3, pole: Vec3, fallback: Vec3, a: f32, b: f32) -> Vec3 {
-    let delta = end - start;
-    let axis = delta.normalize_or(Vec3::NEG_Y);
-    let d = delta.length().max(1e-5);
-    let along = ((a * a - b * b + d * d) / (2. * d)).clamp(-a, a);
-    let reject = |v: Vec3| v - axis * v.dot(axis);
-    let pole = reject(pole)
-        .try_normalize()
-        .or_else(|| reject(fallback).try_normalize())
-        .unwrap_or_else(|| axis.any_orthonormal_vector());
-    start + axis * along + pole * (a * a - along * along).max(0.).sqrt()
 }
 
 #[derive(Default)]

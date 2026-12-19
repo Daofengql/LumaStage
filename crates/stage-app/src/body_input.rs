@@ -216,7 +216,7 @@ impl BodyInput {
         let Some((source, f)) = self.selected() else {
             return serde_json::Value::Null;
         };
-        serde_json::json!({"source":source,"joints":f.pose.joints.len(),"segments":f.pose.directions.len(),"root":f.pose.root.is_some() || f.pose.screen_root.is_some()})
+        serde_json::json!({"source":source,"joints":f.pose.joints.len(),"hands":f.pose.hands.len(),"segments":f.pose.directions.len(),"root":f.pose.root.is_some() || f.pose.screen_root.is_some()})
     }
 
     pub fn sample(&mut self, dt: f32, smoothing: f32) -> Option<BodyFrame> {

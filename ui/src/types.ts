@@ -5,7 +5,7 @@ export type Preset = {
   fps_limit:number, resolution:{mode:'window'}|{mode:'scale',percent:number}|{mode:'fixed',width:number,height:number},
   body_source:'auto'|'camera'|'device'|'off', pet_mode:boolean,
   bg_mode:string, presentation:boolean, always_on_top:boolean, smart_click_through:boolean,
-  active_expr_id:string|null, toggle_states:Record<string,boolean>, idle_enabled:boolean, cursor_follow:boolean,
+  active_expr_id:string|null, toggle_states:Record<string,boolean>, idle_enabled:boolean, idle_motion:number, relax_hands:boolean, cursor_follow:boolean,
   orthographic:boolean, ortho_height:number,
   blink_rate:number, blink_ms:number, blink_jitter:number,
   physics_enabled:boolean, win_w:number, win_h:number, cam_fov:number,
@@ -14,8 +14,8 @@ export type Preset = {
   wind_strength:number, tracking_smoothing:number
 }
 type Capabilities = {
-  first_person:boolean, blink:boolean, follow_cursor:boolean, idle:boolean, face:boolean, body:boolean,
-  lean:boolean, arms:boolean, legs:boolean, position:boolean, sway:boolean, emission:boolean
+  first_person:boolean, blink:boolean, follow_cursor:boolean, idle:boolean, idle_stance:boolean, idle_arms:boolean, relax_arms:boolean, idle_fingers:boolean, face:boolean, body:boolean,
+  lean:boolean, arms:boolean, wrists:boolean, fingers:boolean, legs:boolean, position:boolean, sway:boolean, emission:boolean
 }
 type Avatar = {
   name:string, id:string, capabilities:Capabilities,
@@ -33,7 +33,7 @@ type GlassesState={
 }
 export type AppState = {
   glasses?:GlassesState,
-  body_input?:{source:string,joints:number,segments:number,root:boolean}|null, active_action?:string|null,
+  body_input?:{source:string,joints:number,hands:number,segments:number,root:boolean}|null, active_action?:string|null,
   centerReply?:{ok:boolean}, pending_change?:'switch'|'quit'|null, preset_dirty?:boolean, saved_at?:number, save_error?:string, save_revision?:number,
   previewOpen?:boolean, render_size:[number,number], catalog:Entry[], loading:boolean, notice:string,
   visible:boolean, fps:number, device_face?:boolean, connection_issue?:boolean,

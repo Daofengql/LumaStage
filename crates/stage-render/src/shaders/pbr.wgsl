@@ -221,7 +221,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let refl_str = mat.params0.z;
     let spec_str = mat.params0.w;
     let is_fur = mat.params2.x > 0.5;
-    // Restrain dielectric specular on matte fur so it matches V40/Poiyomi velvety wool-fur look!
+    // Dielectric reflectance comes from spec_str. Metals use the base color.
     let f0 = mix(vec3<f32>(0.04 * mix(0.25, 1.0, spec_str)), albedo, metallic);
     let direct_spec_mult = mix(spec_str, 1.0, metallic);
 
@@ -252,7 +252,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let ibl_spec = prefilter * (f_ibl * brdf.x + brdf.y) * ibl_spec_mult;
     let ambient = (ibl_diff + ibl_spec) * ao * frame.ibl_em_shadow.x;
 
-    // Clearcoat (cornea on eyes & wet mouth mucosa)
+    // Optional clearcoat
     var coat = vec3<f32>(0.0);
     let coat_str = mat.params1.x;
     if (coat_str > 0.001) {
@@ -265,7 +265,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
              + c_refl * (0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0)) * 0.85) * coat_str;
     }
 
-    // MatCap additive highlight for the 5 metals (matches Poiyomi POI_MATCAP0, tuned for deep gold relief!)
+    // Optional per-material MatCap sampled with the view-space normal
     var matcap_add = vec3<f32>(0.0);
     if (mat.params2.z > 0.5) {
         let vn = normalize((mat3x3<f32>(frame.view[0].xyz, frame.view[1].xyz, frame.view[2].xyz)) * n);
@@ -274,14 +274,14 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
         matcap_add = mc * (mat.params1.z * 0.55) * mix(vec3<f32>(1.0), albedo * 1.15, metallic * 0.70) * ao;
     }
 
-    // Crisp rim highlight (separates silhouette on dark cape/hair against desktop & green screen)
+    // The fur material flag selects a softer, albedo-tinted rim.
     let rim_pow = select(3.5, 4.2, is_fur);
     let rim_f = pow(clamp(1.0 - ndotv, 0.0, 1.0), rim_pow);
     let rim_mask = smoothstep(-0.2, 0.7, dot(n, normalize(frame.rim_dir_int.xyz)) * 0.5 + 0.5);
     let rim_tint = select(vec3<f32>(0.78, 0.88, 1.0), mix(albedo, vec3<f32>(1.0, 0.96, 0.88), 0.35), is_fur);
     let rim = rim_tint * rim_f * rim_mask * frame.rim_dir_int.w * select(0.45, 0.28, is_fur) * ao;
 
-    // Linear emission (exact V40/Poiyomi multipliers: 3.10 / 1.04 / 0.90)
+    // Linear emission with material strength and stage intensity
     var em = vec3<f32>(0.0);
     if (mat.params3.x > 0.5) {
         em = textureSample(tex_em, mat_sampler, in.uv).rgb * mat.params0.x * frame.ibl_em_shadow.y;

@@ -39,6 +39,8 @@ pub fn handle(s: &mut Scene, w: &Window, v: &Value) {
                 "blink_ms" => p.blink_ms = n.clamp(80., 500.),
                 "blink_jitter" => p.blink_jitter = n.clamp(0., 45.),
                 "idle_enabled" => p.idle_enabled = b,
+                "idle_motion" => p.idle_motion = n.clamp(0., 150.),
+                "relax_hands" => p.relax_hands = b,
                 "cursor_follow" => p.cursor_follow = b,
                 "body_source" => {
                     if let Ok(mode) = serde_json::from_value(val.clone()) {

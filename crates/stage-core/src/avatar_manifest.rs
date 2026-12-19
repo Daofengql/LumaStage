@@ -54,6 +54,8 @@ pub struct AvatarToggleDef {
     pub meshes: Vec<String>,
     #[serde(default = "default_true")]
     pub default: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locks_jaw: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -193,6 +195,12 @@ impl AvatarManifest {
             }
         }
         false
+    }
+    /// Returns true if any currently active toggle locks the jaw and mouth-open channels.
+    pub fn is_jaw_locked(&self, toggle_states: &HashMap<String, bool>) -> bool {
+        self.toggles
+            .iter()
+            .any(|t| t.locks_jaw && toggle_states.get(&t.id).copied().unwrap_or(t.default))
     }
 }
 

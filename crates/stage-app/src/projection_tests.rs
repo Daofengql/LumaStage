@@ -3,6 +3,7 @@ use glam::{Quat, Vec2, Vec3};
 use stage_core::{
     body::{Joint::*, Space},
     gltf_loader::load_glb_model,
+    hands::{HandPose, Side},
     AvatarManifest, FaceFrame, LoadedModel, PhysicsSystem, RigAnimState,
 };
 use stage_render::CameraState;
@@ -54,7 +55,7 @@ fn screen_directions_follow_orbit_pan_and_lens_without_drift() {
         let rest = |j| model.skeleton.world_pos(ids[&j]);
         let center = rest(Hips);
         let torso = center.distance((rest(LeftUpperArm) + rest(RightUpperArm)) * 0.5);
-        let segments: Vec<_> = f
+        let mut segments: Vec<_> = f
             .pose
             .directions
             .iter()
@@ -68,6 +69,27 @@ fn screen_directions_follow_orbit_pan_and_lens_without_drift() {
                 )
             })
             .collect();
+        for (side, wrist, tip, direction) in [
+            (Side::Left, LeftHand, LeftMiddleProximal, [0.6, 0.8]),
+            (Side::Right, RightHand, RightMiddleProximal, [-0.8, 0.6]),
+        ] {
+            f.pose.hands.insert(
+                side,
+                HandPose {
+                    direction: Some(direction),
+                    bend: [[0.7; 3]; 5],
+                    ..Default::default()
+                },
+            );
+            if ids.contains_key(&tip) {
+                segments.push((
+                    wrist,
+                    tip,
+                    direction.into(),
+                    rest(wrist).distance(rest(tip)),
+                ));
+            }
+        }
         let mut worst = 0_f32;
         for orthographic in [false, true] {
             for size in [(1920, 1080), (1080, 1920), (320, 3840), (512, 512)] {

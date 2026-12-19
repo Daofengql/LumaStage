@@ -5,6 +5,8 @@ import { ScanFace, Video, FlipHorizontal2, CameraOff } from 'lucide-vue-next'
 import { send, previewChannel } from './useBridge'
 import FaceSettings from './FaceSettings.vue'
 import type { Values } from './faceTuning'
+import { connections, handColors, type Hand } from './hands'
+import HandDetail from './HandDetail.vue'
 const page = ref('追踪预览')
 const settings = ref<InstanceType<typeof FaceSettings>>()
 const raw = shallowRef<Values|null>(null)
@@ -12,7 +14,9 @@ const output = shallowRef<Values|null>(null)
 const canvas = ref<HTMLCanvasElement>()
 const video = ref(true), landmarks = ref(true), mirror = ref(true)
 const active = ref(false), status = ref('已关闭'), fps = ref(0)
-const bodyStatus=ref('')
+const bodyStatus=ref(''), handStatus=ref('')
+const showHands=ref(false), aspect=ref(1)
+const handPoints=shallowRef<Pick<Hand,'points'|'side'>[]>([])
 const hasShoulders=ref(false)
 const bodyFrame=shallowRef<Record<string,number>|null>(null)
 const frame = shallowRef<Record<string, number> | null>(null)
@@ -35,7 +39,8 @@ function clear() {
   raw.value = output.value = null
   hasShoulders.value=false
   bodyFrame.value=null
-  bodyStatus.value=''
+  bodyStatus.value=handStatus.value=''
+  handPoints.value=[]
   frame.value = null
   start = count = fps.value = 0
 }
@@ -96,6 +101,33 @@ onMounted(() => {
         }
       }
     }
+    handStatus.value=data.handStatus??''
+    handPoints.value=data.hands??[]
+    aspect.value=c.height/c.width
+    if(landmarks.value && handPoints.value.length) {
+      ctx.save()
+      ctx.lineWidth=1.7
+      ctx.lineCap='round'
+      ctx.shadowColor='#081a23'
+      ctx.shadowBlur=2
+      for(const {side,points} of handPoints.value) {
+        ctx.strokeStyle=handColors[side]
+        ctx.beginPath()
+        for(const [a,b] of connections){
+          ctx.moveTo(points[a][0]*c.width,points[a][1]*c.height)
+          ctx.lineTo(points[b][0]*c.width,points[b][1]*c.height)
+        }
+        ctx.stroke()
+        ctx.fillStyle='#fff'
+        ctx.beginPath()
+        for(const [x,y] of points){
+          ctx.moveTo(x*c.width+1.6,y*c.height)
+          ctx.arc(x*c.width,y*c.height,1.6,0,Math.PI*2)
+        }
+        ctx.fill()
+      }
+      ctx.restore()
+    }
     hasShoulders.value=!!data.shoulders
     bodyStatus.value=data.bodyStatus
     if (landmarks.value && data.shoulders) {
@@ -116,7 +148,7 @@ onMounted(() => {
     output.value = data.output ?? null
     frame.value = data.frame
     active.value = true
-    status.value = data.frame ? '正在追踪面部' : data.bodyFrame ? '仅追踪到身体' : '请让人脸进入画面'
+    status.value = data.status
     const now = performance.now()
     if (!start) start = now
     else count++
@@ -172,6 +204,14 @@ onUnmounted(() => { clearTimeout(timeout); bus.close() })
           <strong>{{bodyFrame && hasShoulders ? Math.round(bodyFrame[key]*180/Math.PI)+'°' : '—'}}</strong>
         </div>
       </div>
+      <template v-if="handStatus">
+        <div class="hand-row">
+          <small class="hand-status">{{handStatus}}</small>
+          <button v-if="landmarks && (showHands || handPoints.length)" class="link"
+            :aria-expanded="showHands" @click="showHands=!showHands">{{showHands?'收起':'放大双手'}}</button>
+        </div>
+        <HandDetail v-if="showHands && landmarks" :hands="handPoints" :aspect="aspect" :mirror="mirror"/>
+      </template>
       <h2>表情变化</h2>
       <div class="metric" v-for="[key,label] in channels" :key="key">
         {{label}}<div class="bar"><div :style="{width:100*(frame?.[key]??0)+'%'}"/></div>
@@ -214,6 +254,9 @@ canvas,.placeholder-text{position:absolute;inset:0;width:100%;height:100%;object
 .placeholder-text button{margin-top:5px}
 .placeholder-text svg{height:32px;width:32px;color:var(--muted)}
 .readouts small{margin:4px 0 0}
+.hand-row{display:flex;align-items:center;justify-content:space-between;gap:4px;min-height:25px;margin-bottom:4px}
+.hand-row .hand-status{margin:0}
+.hand-row button{flex:none;font-size:12px;min-height:24px;padding:0}
 .readouts{display:flex;flex-direction:column;padding:13px 15px;background:var(--surface);overflow:auto}
 .readouts h2{font-size:13px}
 .angles{display:flex;justify-content:space-between;text-align:center;margin:7px 0;padding-bottom:8px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
